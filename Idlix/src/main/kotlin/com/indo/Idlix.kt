@@ -59,18 +59,18 @@ class Idlix : MainAPI() {
      * Format: slug to (label to queryFilter)
      */
     private val catalogues = listOf(
-        "trending-24h" to ("Trending 24h" to "path=api/trending/top&limit=15&period=24h"),
+        "trending-24h" to ("Trending Now" to "path=api/trending/top&limit=15&period=24h"),
         "trending-id-24h" to ("Trending Indonesia" to "path=api/trending/top&limit=15&period=24h&country=ID"),
         "anime" to ("Anime" to "genre=animation&country=JP&language=ja"),
         "korean-drama" to ("Korean Drama" to "genre=drama&country=KR&language=ko"),
         "chinese-drama" to ("Chinese Drama" to "genre=drama&country=CN&language=zh"),
         "japanese-drama" to ("Japanese Drama" to "genre=drama&excludeGenre=animation&country=JP&language=ja"),
         "thai-drama" to ("Thai Drama" to "genre=drama&country=TH&language=th"),
-        "netflix" to ("Netflix" to "network=netflix&sort=release"),
-        "hbo" to ("HBO" to "network=hbo&sort=release"),
-        "prime-video" to ("Prime Video" to "network=prime-video&sort=release"),
-        "disney-plus" to ("Disney+" to "network=disney-plus&sort=release"),
-        "apple-tv-plus" to ("Apple TV+" to "network=apple-tv-plus&sort=release"),
+        "netflix" to ("Netflix" to "network=netflix&sort=latest"),
+        "hbo" to ("HBO" to "network=hbo&sort=latest"),
+        "prime-video" to ("Prime Video" to "network=prime-video&sort=latest"),
+        "disney-plus" to ("Disney+" to "network=disney-plus&sort=latest"),
+        "apple-tv-plus" to ("Apple TV+" to "network=apple-tv-plus&sort=latest"),
     )
 
     /** Daftar Networks lengkap mengikuti urutan halaman Networks IdlixProvider. */
