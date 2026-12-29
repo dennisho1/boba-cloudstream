@@ -59,6 +59,8 @@ class Idlix : MainAPI() {
      * Format: slug to (label to queryFilter)
      */
     private val catalogues = listOf(
+        "trending-24h" to ("Trending 24h" to "path=api/trending/top&limit=15&period=24h"),
+        "trending-id-24h" to ("Trending Indonesia" to "path=api/trending/top&limit=15&period=24h&country=ID"),
         "anime" to ("Anime" to "genre=animation&country=JP&language=ja"),
         "korean-drama" to ("Korean Drama" to "genre=drama&country=KR&language=ko"),
         "chinese-drama" to ("Chinese Drama" to "genre=drama&country=CN&language=zh"),
@@ -122,8 +124,13 @@ class Idlix : MainAPI() {
         add(MainPageData("Recently Added Movies", "movies"))
         add(MainPageData("Recently Added Series", "series"))
         catalogues.forEach { (_, v) ->
-            val query = if (v.second.contains("sort=")) v.second else "${v.second}&sort=latest"
-            add(MainPageData(v.first, "browse&$query"))
+            val filter = v.second
+            val dataKey = when {
+                filter.startsWith("path=") -> filter
+                filter.contains("sort=") -> "browse&$filter"
+                else -> "browse&$filter&sort=latest"
+            }
+            add(MainPageData(v.first, dataKey))
         }
     }
 
@@ -146,7 +153,11 @@ class Idlix : MainAPI() {
             }
         }
         catalogues.forEach { (slug, v) ->
-            val itemSorts = if (v.second.contains("sort=release")) releaseFirstSorts else sortsArray
+            val itemSorts = when {
+                v.second.startsWith("path=") -> JSONArray()
+                v.second.contains("sort=release") -> releaseFirstSorts
+                else -> sortsArray
+            }
             categories.put(
                 JSONObject()
                     .put("id", slug)
@@ -203,6 +214,24 @@ class Idlix : MainAPI() {
                     ?: throw ErrorLoadingException("Kategori tidak ditemukan: $categoryId")
             }
         }
+        val label = if (categoryId == "network") "Networks"
+        else catalogues.firstOrNull { it.first == categoryId }?.second?.first ?: categoryId
+        if (rawFilter.startsWith("path=")) {
+            if (page > 1) return@runBlocking newSearchResponseList(emptyList(), false)
+            val raw = rawFilter.removePrefix("path=")
+            val apiPath = raw.substringBefore("&")
+            val queryParams = raw.substringAfter("&", "")
+            val result = getApiSection(
+                name = label,
+                page = 1,
+                apiPath = apiPath,
+                extraQuery = queryParams,
+                defaultIsSeries = false,
+                limit = 15,
+                paginate = false,
+            )
+            return@runBlocking newSearchResponseList(result.section?.list.orEmpty().distinctBy { it.url }, false)
+        }
         val explicitSort = chosen["sort"]?.takeIf { s -> sorts.any { it.first == s } }
         val extraQuery = when {
             explicitSort != null -> {
@@ -212,8 +241,6 @@ class Idlix : MainAPI() {
             rawFilter.contains("sort=") -> rawFilter
             else -> "$rawFilter&sort=latest"
         }
-        val label = if (categoryId == "network") "Networks"
-        else catalogues.firstOrNull { it.first == categoryId }?.second?.first ?: categoryId
         val result = getApiSection(
             name = label,
             page = page.coerceAtLeast(1),
@@ -292,6 +319,12 @@ class Idlix : MainAPI() {
         ensureMainUrl()
         val dataKey = request.data
         val target = when {
+            dataKey.startsWith("path=") -> {
+                val raw = dataKey.removePrefix("path=")
+                val apiPath = raw.substringBefore("&")
+                val queryParams = raw.substringAfter("&", "")
+                BrowseTarget(apiPath, queryParams, defaultIsSeries = false, limit = 15, paginate = false)
+            }
             dataKey.startsWith("browse&") -> {
                 BrowseTarget("api/browse", dataKey.removePrefix("browse&"), defaultIsSeries = false, limit = 36)
             }
@@ -302,6 +335,9 @@ class Idlix : MainAPI() {
                 BrowseTarget("api/movies", "", defaultIsSeries = false, limit = 30)
             }
         }
+        if (!target.paginate && page > 1) {
+            return newHomePageResponse(emptyList(), hasNext = false)
+        }
         val (section, hasNext, errorMsg) = getApiSection(
             name = request.name,
             page = page,
@@ -309,6 +345,7 @@ class Idlix : MainAPI() {
             extraQuery = target.extraQuery,
             defaultIsSeries = target.defaultIsSeries,
             limit = target.limit,
+            paginate = target.paginate,
         )
         if (section == null && page <= 1) {
             throw ErrorLoadingException(
@@ -328,6 +365,7 @@ class Idlix : MainAPI() {
         val extraQuery: String,
         val defaultIsSeries: Boolean,
         val limit: Int,
+        val paginate: Boolean = true,
     )
 
     private data class SectionResult(
@@ -343,9 +381,15 @@ class Idlix : MainAPI() {
         extraQuery: String = "",
         defaultIsSeries: Boolean = apiPath.contains("series"),
         limit: Int = 24,
+        paginate: Boolean = true,
     ): SectionResult {
-        val querySuffix = if (extraQuery.isNotBlank()) "&$extraQuery" else ""
-        val url = "$mainUrl/$apiPath?page=$page&limit=$limit$querySuffix"
+        val url = if (paginate) {
+            val querySuffix = if (extraQuery.isNotBlank()) "&$extraQuery" else ""
+            "$mainUrl/$apiPath?page=$page&limit=$limit$querySuffix"
+        } else {
+            val querySuffix = if (extraQuery.isNotBlank()) "?$extraQuery" else ""
+            "$mainUrl/$apiPath$querySuffix"
+        }
         val resp = try {
             app.get(url, headers = apiHeaders, interceptor = cfKiller, timeout = 25L)
         } catch (e: Exception) {
@@ -356,10 +400,17 @@ class Idlix : MainAPI() {
             Log.d(TAG, "section $url answered ${resp.code}")
             return SectionResult(null, false, "HTTP ${resp.code}")
         }
-        val json = try { JSONObject(resp.text) } catch (e: Exception) { null }
-            ?: return SectionResult(null, false, "respons tidak terbaca (HTTP ${resp.code})")
-        val data = json.optJSONArray("data")
-            ?: return SectionResult(null, false, "respons tidak terbaca (HTTP ${resp.code})")
+        val trimmed = resp.text.trim()
+        val json = if (trimmed.startsWith("{")) {
+            try { JSONObject(trimmed) } catch (_: Exception) { null }
+        } else null
+        val data = when {
+            trimmed.startsWith("[") -> try { JSONArray(trimmed) } catch (_: Exception) { null }
+            json != null -> json.optJSONArray("data")
+                ?: json.optJSONArray("items")
+                ?: json.optJSONArray("results")
+            else -> null
+        } ?: return SectionResult(null, false, "respons tidak terbaca (HTTP ${resp.code})")
         val isBrowse = apiPath.contains("browse")
         val items = (0 until data.length()).mapNotNull { i ->
             val item = data.optJSONObject(i) ?: return@mapNotNull null
@@ -395,11 +446,11 @@ class Idlix : MainAPI() {
             }
         }
         val distinctItems = items.distinctBy { it.url }
-        val pagination = json.optJSONObject("pagination")
-        val hasNext = if (pagination != null && pagination.has("totalPages")) {
-            page < pagination.optInt("totalPages", 1)
-        } else {
-            distinctItems.size >= limit
+        val pagination = json?.optJSONObject("pagination")
+        val hasNext = when {
+            !paginate -> false
+            pagination != null && pagination.has("totalPages") -> page < pagination.optInt("totalPages", 1)
+            else -> distinctItems.size >= limit
         }
         return if (distinctItems.isEmpty()) {
             SectionResult(null, false, null)
