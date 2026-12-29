@@ -64,6 +64,11 @@ class Idlix : MainAPI() {
         "chinese-drama" to ("Chinese Drama" to "genre=drama&country=CN&language=zh"),
         "japanese-drama" to ("Japanese Drama" to "genre=drama&excludeGenre=animation&country=JP&language=ja"),
         "thai-drama" to ("Thai Drama" to "genre=drama&country=TH&language=th"),
+        "netflix" to ("Netflix" to "network=netflix&sort=release"),
+        "hbo" to ("HBO" to "network=hbo&sort=release"),
+        "prime-video" to ("Prime Video" to "network=prime-video&sort=release"),
+        "disney-plus" to ("Disney+" to "network=disney-plus&sort=release"),
+        "apple-tv-plus" to ("Apple TV+" to "network=apple-tv-plus&sort=release"),
     )
 
     /** Daftar Networks lengkap mengikuti urutan halaman Networks IdlixProvider. */
@@ -117,7 +122,8 @@ class Idlix : MainAPI() {
         add(MainPageData("Recently Added Movies", "movies"))
         add(MainPageData("Recently Added Series", "series"))
         catalogues.forEach { (_, v) ->
-            add(MainPageData(v.first, "browse&${v.second}&sort=latest"))
+            val query = if (v.second.contains("sort=")) v.second else "${v.second}&sort=latest"
+            add(MainPageData(v.first, "browse&$query"))
         }
     }
 
@@ -133,13 +139,20 @@ class Idlix : MainAPI() {
             }
         }
         val categories = JSONArray()
+        val releaseFirstSorts = JSONArray().apply {
+            val ordered = sorts.sortedByDescending { it.first == "release" }
+            ordered.forEach { (value, label) ->
+                put(JSONObject().put("value", value).put("label", label))
+            }
+        }
         catalogues.forEach { (slug, v) ->
+            val itemSorts = if (v.second.contains("sort=release")) releaseFirstSorts else sortsArray
             categories.put(
                 JSONObject()
                     .put("id", slug)
                     .put("name", v.first)
                     .put("filters", JSONArray())
-                    .put("sorts", sortsArray)
+                    .put("sorts", itemSorts)
             )
         }
         val networkOptions = JSONArray().apply {
@@ -178,8 +191,7 @@ class Idlix : MainAPI() {
             return@runBlocking newSearchResponseList(items.distinctBy { it.url }, false)
         }
         val chosen = parseChosenFilters(filtersJson)
-        val sort = chosen["sort"]?.takeIf { s -> sorts.any { it.first == s } } ?: "latest"
-        val filterQuery = when (categoryId) {
+        val rawFilter = when (categoryId) {
             "network" -> {
                 val selectedNet = chosen["network"]
                     ?.takeIf { n -> networks.any { it.first == n } }
@@ -191,13 +203,22 @@ class Idlix : MainAPI() {
                     ?: throw ErrorLoadingException("Kategori tidak ditemukan: $categoryId")
             }
         }
+        val explicitSort = chosen["sort"]?.takeIf { s -> sorts.any { it.first == s } }
+        val extraQuery = when {
+            explicitSort != null -> {
+                val base = rawFilter.replace(Regex("""(^|&)sort=[^&]*"""), "").trim('&')
+                "$base&sort=$explicitSort"
+            }
+            rawFilter.contains("sort=") -> rawFilter
+            else -> "$rawFilter&sort=latest"
+        }
         val label = if (categoryId == "network") "Networks"
         else catalogues.firstOrNull { it.first == categoryId }?.second?.first ?: categoryId
         val result = getApiSection(
             name = label,
             page = page.coerceAtLeast(1),
             apiPath = "api/browse",
-            extraQuery = "$filterQuery&sort=$sort",
+            extraQuery = extraQuery,
             defaultIsSeries = false,
             limit = 36,
         )
