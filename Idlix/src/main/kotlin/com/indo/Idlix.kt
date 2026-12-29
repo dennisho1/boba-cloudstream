@@ -958,9 +958,12 @@ class Idlix : MainAPI() {
                     if (subsArray != null) {
                         subtitles = (0 until subsArray.length()).mapNotNull { i ->
                             val sub = subsArray.optJSONObject(i) ?: return@mapNotNull null
-                            val lang = sub.optString("label").ifBlank { sub.optString("lang", "") }
+                            val label = sub.optString("label").ifBlank { sub.optString("lang", "") }
+                            val langCode = sub.optString("lang", "")
                             val path = sub.optString("path", "")
-                            if (lang.isNotBlank() && path.isNotBlank()) Pair(lang, path) else null
+                            if (label.isNotBlank() && path.isNotBlank() && isIndonesianOrEnglish(label, langCode)) {
+                                Pair(label, path)
+                            } else null
                         }
                     }
                 } catch (_: Exception) {}
@@ -983,9 +986,12 @@ class Idlix : MainAPI() {
                         if (subsArray != null && subtitles.isEmpty()) {
                             subtitles = (0 until subsArray.length()).mapNotNull { i ->
                                 val sub = subsArray.optJSONObject(i) ?: return@mapNotNull null
-                                val lang = sub.optString("label").ifBlank { sub.optString("lang", "") }
+                                val label = sub.optString("label").ifBlank { sub.optString("lang", "") }
+                                val langCode = sub.optString("lang", "")
                                 val path = sub.optString("path", "")
-                                if (lang.isNotBlank() && path.isNotBlank()) Pair(lang, path) else null
+                                if (label.isNotBlank() && path.isNotBlank() && isIndonesianOrEnglish(label, langCode)) {
+                                    Pair(label, path)
+                                } else null
                             }
                         }
                     } catch (_: Exception) {}
@@ -1086,6 +1092,18 @@ class Idlix : MainAPI() {
         }
     }
 
+    /** Hanya ambil subtitle Bahasa Indonesia dan English. */
+    private fun isIndonesianOrEnglish(label: String, lang: String): Boolean {
+        val l = label.trim().lowercase()
+        val c = lang.trim().lowercase()
+        if (c in setOf("id", "ind", "in", "en", "eng") ||
+            c.startsWith("id-") || c.startsWith("id_") ||
+            c.startsWith("en-") || c.startsWith("en_")
+        ) return true
+        if (l.contains("indonesia") || l.contains("english") || l.contains("inggris")) return true
+        return Regex("""\b(?:id|ind|indo|en|eng)\b""").containsMatchIn(l)
+    }
+
     private suspend fun emitSubtitles(
         subs: JSONArray,
         userAgent: String?,
@@ -1096,8 +1114,10 @@ class Idlix : MainAPI() {
         for (i in 0 until subs.length()) {
             val sub = subs.optJSONObject(i) ?: continue
             val label = sub.optString("label").ifBlank { sub.optString("lang") }
+            val langCode = sub.optString("lang", "")
             val path = sub.optString("path")
             if (label.isBlank() || path.isBlank()) continue
+            if (!isIndonesianOrEnglish(label, langCode)) continue
             subtitleCallback(newSubtitleFile(label, if (path.startsWith("http")) path else fixUrl(path)) {
                 this.headers = subHeaders
             })
