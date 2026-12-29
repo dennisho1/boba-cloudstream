@@ -34,9 +34,15 @@ class Idlix : MainAPI() {
     override var mainUrl = "https://z4.idlixku.com"
     override var name = "Idlix"
     override val hasMainPage = true
+    override val hasQuickSearch = true
     override var lang = "id"
     override val hasDownloadSupport = true
-    override val supportedTypes = setOf(TvType.Movie, TvType.TvSeries)
+    override val supportedTypes = setOf(
+        TvType.Movie,
+        TvType.TvSeries,
+        TvType.AsianDrama,
+        TvType.Anime,
+    )
 
     private val cfKiller = CloudflareKiller()
 
@@ -48,9 +54,171 @@ class Idlix : MainAPI() {
             "Referer" to "$mainUrl/"
         )
 
-    override val mainPage = mainPageOf(
-        "$mainUrl/" to "Home"
+    /**
+     * Katalog halaman (/anime, /korean-drama, ...) sebagai filter /api/browse.
+     * Format: slug to (label to queryFilter)
+     */
+    private val catalogues = listOf(
+        "anime" to ("Anime" to "genre=animation&country=JP&language=ja"),
+        "korean-drama" to ("Korean Drama" to "genre=drama&country=KR&language=ko"),
+        "chinese-drama" to ("Chinese Drama" to "genre=drama&country=CN&language=zh"),
+        "japanese-drama" to ("Japanese Drama" to "genre=drama&excludeGenre=animation&country=JP&language=ja"),
+        "thai-drama" to ("Thai Drama" to "genre=drama&country=TH&language=th"),
     )
+
+    /** Daftar Networks lengkap mengikuti urutan halaman Networks IdlixProvider. */
+    private val networks = listOf(
+        "netflix" to "Netflix",
+        "hbo" to "HBO",
+        "prime-video" to "Prime Video",
+        "disney-plus" to "Disney+",
+        "apple-tv-plus" to "Apple TV+",
+        "tencent-video" to "Tencent Video",
+        "tvn" to "tvN",
+        "iqiyi" to "iQIYI",
+        "sbs" to "SBS",
+        "mbc" to "MBC",
+        "tv-tokyo" to "TV Tokyo",
+        "kbs" to "KBS",
+        "jtbc" to "JTBC",
+        "fuji-tv" to "Fuji TV",
+        "youku" to "Youku",
+        "nbc" to "NBC",
+        "tving" to "TVING",
+        "paramount-plus" to "Paramount+",
+        "mango-tv" to "Mango TV",
+        "bbc" to "BBC",
+        "wavve" to "Wavve",
+        "fox" to "FOX",
+        "peacock" to "Peacock",
+        "cbs" to "CBS",
+        "youtube" to "YouTube",
+        "bilibili" to "bilibili",
+        "showtime" to "Showtime",
+        "cartoon-network" to "Cartoon Network",
+        "starz" to "STARZ",
+        "sky" to "Sky",
+        "channel-4" to "Channel 4",
+        "crunchyroll" to "Crunchyroll",
+    )
+
+    /** Opsi pengurutan kategori; item pertama adalah default. */
+    private val sorts = listOf(
+        "latest" to "Latest",
+        "popular" to "Popular",
+        "rating" to "Top Rated",
+        "views" to "Most Viewed",
+        "release" to "Release Date",
+    )
+
+    // Baris beranda persis seperti IdlixProvider: 2 baris terbaru + 5 katalog utama.
+    // Networks & opsi urutan tersedia di menu Kategori (csCategories / csCategoryPage).
+    override val mainPage = buildList {
+        add(MainPageData("Recently Added Movies", "movies"))
+        add(MainPageData("Recently Added Series", "series"))
+        catalogues.forEach { (_, v) ->
+            add(MainPageData(v.first, "browse&${v.second}&sort=latest"))
+        }
+    }
+
+    /**
+     * Kontrak kategori untuk aplikasi klien yang mendukung `cs3engine.categories`
+     * (seperti SkyStream Dev / StreamLah), menghasilkan baris pill "Kategori" di atas beranda.
+     * Dipanggil lewat reflection sehingga harus public & non-suspending.
+     */
+    fun csCategories(): String {
+        val sortsArray = JSONArray().apply {
+            sorts.forEach { (value, label) ->
+                put(JSONObject().put("value", value).put("label", label))
+            }
+        }
+        val categories = JSONArray()
+        catalogues.forEach { (slug, v) ->
+            categories.put(
+                JSONObject()
+                    .put("id", slug)
+                    .put("name", v.first)
+                    .put("filters", JSONArray())
+                    .put("sorts", sortsArray)
+            )
+        }
+        val networkOptions = JSONArray().apply {
+            networks.forEach { (slug, label) ->
+                put(JSONObject().put("value", slug).put("label", label))
+            }
+        }
+        val networkFilter = JSONObject()
+            .put("key", "network")
+            .put("name", "Network")
+            .put("options", networkOptions)
+        categories.put(
+            JSONObject()
+                .put("id", "network")
+                .put("name", "Networks")
+                .put("filters", JSONArray().put(networkFilter))
+                .put("sorts", sortsArray)
+        )
+        return categories.toString()
+    }
+
+    /**
+     * Mengambil satu halaman dari menu Kategori (`cs3engine.categories`).
+     * Dipanggil lewat reflection sehingga harus public & non-suspending.
+     */
+    fun csCategoryPage(
+        categoryId: String,
+        filtersJson: String,
+        query: String,
+        page: Int,
+    ): SearchResponseList = runBlocking {
+        ensureMainUrl()
+        val trimmedQuery = query.trim()
+        if (trimmedQuery.isNotEmpty()) {
+            val items = if (page <= 1) search(trimmedQuery) else emptyList()
+            return@runBlocking newSearchResponseList(items.distinctBy { it.url }, false)
+        }
+        val chosen = parseChosenFilters(filtersJson)
+        val sort = chosen["sort"]?.takeIf { s -> sorts.any { it.first == s } } ?: "latest"
+        val filterQuery = when (categoryId) {
+            "network" -> {
+                val selectedNet = chosen["network"]
+                    ?.takeIf { n -> networks.any { it.first == n } }
+                    ?: networks.first().first
+                "network=$selectedNet"
+            }
+            else -> {
+                catalogues.firstOrNull { it.first == categoryId }?.second?.second
+                    ?: throw ErrorLoadingException("Kategori tidak ditemukan: $categoryId")
+            }
+        }
+        val label = if (categoryId == "network") "Networks"
+        else catalogues.firstOrNull { it.first == categoryId }?.second?.first ?: categoryId
+        val result = getApiSection(
+            name = label,
+            page = page.coerceAtLeast(1),
+            apiPath = "api/browse",
+            extraQuery = "$filterQuery&sort=$sort",
+            defaultIsSeries = false,
+            limit = 36,
+        )
+        val items = result.section?.list.orEmpty().distinctBy { it.url }
+        newSearchResponseList(items, result.hasNext && items.isNotEmpty())
+    }
+
+    private fun parseChosenFilters(filtersJson: String): Map<String, String> = try {
+        val obj = JSONObject(filtersJson.ifBlank { "{}" })
+        val out = LinkedHashMap<String, String>()
+        val keys = obj.keys()
+        while (keys.hasNext()) {
+            val key = keys.next()
+            if (obj.isNull(key)) continue
+            val value = obj.optString(key, "").trim()
+            if (value.isNotEmpty()) out[key] = value
+        }
+        out
+    } catch (_: Exception) {
+        emptyMap()
+    }
 
     private var mainUrlCheckedAt = 0L
     private val mainUrlLock = Mutex()
@@ -101,39 +269,77 @@ class Idlix : MainAPI() {
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
         ensureMainUrl()
-        val results = listOf(
-            getApiSection("Movies", page, "api/movies"),
-            getApiSection("TV Series", page, "api/series"),
+        val dataKey = request.data
+        val target = when {
+            dataKey.startsWith("browse&") -> {
+                BrowseTarget("api/browse", dataKey.removePrefix("browse&"), defaultIsSeries = false, limit = 36)
+            }
+            dataKey == "series" -> {
+                BrowseTarget("api/series", "", defaultIsSeries = true, limit = 30)
+            }
+            else -> {
+                BrowseTarget("api/movies", "", defaultIsSeries = false, limit = 30)
+            }
+        }
+        val (section, hasNext, errorMsg) = getApiSection(
+            name = request.name,
+            page = page,
+            apiPath = target.apiPath,
+            extraQuery = target.extraQuery,
+            defaultIsSeries = target.defaultIsSeries,
+            limit = target.limit,
         )
-        val sections = results.mapNotNull { it.first }
-        if (sections.isEmpty() && page <= 1) {
-            val detail = results.mapNotNull { it.second }.distinct().joinToString(", ")
+        if (section == null && page <= 1) {
             throw ErrorLoadingException(
-                "Katalog Idlix gagal dimuat" +
-                    (if (detail.isNotBlank()) " ($detail)" else " (kosong dari server)") +
+                "Katalog ${request.name} gagal dimuat" +
+                    (if (!errorMsg.isNullOrBlank()) " ($errorMsg)" else " (kosong dari server)") +
                     ". Coba lagi sebentar lagi."
             )
         }
-        val hasNext = sections.any { it.list.size >= 24 }
-        return newHomePageResponse(sections, hasNext = hasNext)
+        return newHomePageResponse(
+            list = if (section != null) listOf(section) else emptyList(),
+            hasNext = hasNext,
+        )
     }
 
-    // Pair(seksi, pesan gagal berkode): satu seksi gagal tidak
-    // mematikan seksi lain, tetapi keduanya kosong di page 1 = error.
-    private suspend fun getApiSection(name: String, page: Int, apiPath: String): Pair<HomePageList?, String?> {
+    private data class BrowseTarget(
+        val apiPath: String,
+        val extraQuery: String,
+        val defaultIsSeries: Boolean,
+        val limit: Int,
+    )
+
+    private data class SectionResult(
+        val section: HomePageList?,
+        val hasNext: Boolean,
+        val error: String?,
+    )
+
+    private suspend fun getApiSection(
+        name: String,
+        page: Int,
+        apiPath: String,
+        extraQuery: String = "",
+        defaultIsSeries: Boolean = apiPath.contains("series"),
+        limit: Int = 24,
+    ): SectionResult {
+        val querySuffix = if (extraQuery.isNotBlank()) "&$extraQuery" else ""
+        val url = "$mainUrl/$apiPath?page=$page&limit=$limit$querySuffix"
         val resp = try {
-            app.get("$mainUrl/$apiPath?page=$page&limit=24", headers = apiHeaders, interceptor = cfKiller, timeout = 25L)
+            app.get(url, headers = apiHeaders, interceptor = cfKiller, timeout = 25L)
         } catch (e: Exception) {
-            Log.d(TAG, "section $apiPath failed: $e")
-            return null to "jaringan: ${e.message ?: e.javaClass.simpleName}"
+            Log.d(TAG, "section $url failed: $e")
+            return SectionResult(null, false, "jaringan: ${e.message ?: e.javaClass.simpleName}")
         }
         if (resp.code !in 200..299) {
-            Log.d(TAG, "section $apiPath answered ${resp.code}")
-            return null to "HTTP ${resp.code}"
+            Log.d(TAG, "section $url answered ${resp.code}")
+            return SectionResult(null, false, "HTTP ${resp.code}")
         }
-        val text = resp.text
-        val data = try { JSONObject(text).optJSONArray("data") } catch (e: Exception) { null }
-            ?: return null to "respons tidak terbaca (HTTP ${resp.code})"
+        val json = try { JSONObject(resp.text) } catch (e: Exception) { null }
+            ?: return SectionResult(null, false, "respons tidak terbaca (HTTP ${resp.code})")
+        val data = json.optJSONArray("data")
+            ?: return SectionResult(null, false, "respons tidak terbaca (HTTP ${resp.code})")
+        val isBrowse = apiPath.contains("browse")
         val items = (0 until data.length()).mapNotNull { i ->
             val item = data.optJSONObject(i) ?: return@mapNotNull null
             val slug = item.optString("slug", "")
@@ -148,21 +354,40 @@ class Idlix : MainAPI() {
                     else -> null
                 }
             }
-            val isSeries = apiPath.contains("series")
+            val contentType = item.optString("contentType", "")
+            val isSeries = when {
+                contentType.equals("movie", ignoreCase = true) -> false
+                contentType.isNotBlank() -> true
+                isBrowse -> true
+                else -> defaultIsSeries
+            }
             val year = yearOf(item, isSeries)
             val href = if (isSeries) "/series/$slug" else "/movie/$slug"
-            if (isSeries)
+            if (isSeries) {
                 newTvSeriesSearchResponse(title, fixUrl(href), TvType.TvSeries) {
                     this.posterUrl = poster; this.score = Score.from10(voteAvg); this.year = year
                 }
-            else
+            } else {
                 newMovieSearchResponse(title, fixUrl(href), TvType.Movie) {
                     this.posterUrl = poster; this.score = Score.from10(voteAvg); this.year = year
                 }
+            }
         }
         val distinctItems = items.distinctBy { it.url }
-        return if (distinctItems.isEmpty()) null to null else HomePageList(name, distinctItems) to null
+        val pagination = json.optJSONObject("pagination")
+        val hasNext = if (pagination != null && pagination.has("totalPages")) {
+            page < pagination.optInt("totalPages", 1)
+        } else {
+            distinctItems.size >= limit
+        }
+        return if (distinctItems.isEmpty()) {
+            SectionResult(null, false, null)
+        } else {
+            SectionResult(HomePageList(name, distinctItems), hasNext, null)
+        }
     }
+
+    override suspend fun quickSearch(query: String): List<SearchResponse> = search(query)
 
     override suspend fun search(query: String): List<SearchResponse> {
         ensureMainUrl()
@@ -347,7 +572,11 @@ class Idlix : MainAPI() {
                     }
                     if (episodeUrls.isNotEmpty()) {
                         val distinctEpisodes = episodeUrls.distinctBy { it.data }
-                        val response = newTvSeriesLoadResponse(title, url, TvType.TvSeries, distinctEpisodes) {
+                        val type = if (
+                            seriesJson.optString("country") == "KR" ||
+                            seriesJson.optString("originalLanguage") in setOf("ko", "zh", "th", "ja")
+                        ) TvType.AsianDrama else TvType.TvSeries
+                        val response = newTvSeriesLoadResponse(title, url, type, distinctEpisodes) {
                             posterUrl = poster
                             backgroundPosterUrl = backdrop
                             this.plot = plot
@@ -798,23 +1027,6 @@ class Idlix : MainAPI() {
         return false
     }
 
-    /**
-     * Guest playback now needs a Cloudflare Turnstile token on the session claim, which only the
-     * site's own player can obtain. Load the real page in a WebView, start the player, wait out the
-     * preroll, and capture the master playlist it requests. The master is served as
-     * `majorplay.net/v/<zone>/<videoId>/config-<n>.json?t=...&pm=browser` (HLS despite the .json name);
-     * its token must be carried to every variant, init map and segment, which getVideoInterceptor does.
-     *
-     * The WebView must run as a plain browser: with useOkhttp the resolver replays the page's requests
-     * through OkHttp, which drops POST bodies (claim, redeem) and Set-Cookie (the `did` cookie set by
-     * play-info), and a spoofed desktop user agent makes Turnstile fall back to an interactive check
-     * that nobody can click in a hidden WebView.
-     *
-     * The injected script also copies the claim and redeem responses (claim, renewal token, master
-     * URL, subtitles) into a request the resolver answers locally; that gives the subtitles and what
-     * getVideoInterceptor needs to get a new stream token once the first one (1 hour) runs out.
-     * The master request itself stays as a fallback.
-     */
     private suspend fun tryLoadFromWebView(
         data: String,
         subtitleCallback: (SubtitleFile) -> Unit,
@@ -929,12 +1141,6 @@ class Idlix : MainAPI() {
         })
     }
 
-    /**
-     * One playback: the master's token and what is needed to get a new one. The stream token runs
-     * out an hour after redeem, the claim it came from lasts 12 hours, and the site gets a new
-     * master URL by redeeming the same claim again (or, once the claim is gone, renewing it with
-     * the renewal token). Neither needs another Turnstile check.
-     */
     private class StreamSession(
         masterUrl: HttpUrl,
         var claim: String?,
@@ -948,14 +1154,12 @@ class Idlix : MainAPI() {
         @Volatile var query: String = masterUrl.encodedQuery.orEmpty()
         var lastRefreshAt = 0L
 
-        // Only for testing the refresh: makes the first token look like it runs out early.
         @Volatile var forcedExpiry: Long =
             if (FORCE_REFRESH_AFTER_SEC > 0) System.currentTimeMillis() / 1000 + FORCE_REFRESH_AFTER_SEC
             else Long.MAX_VALUE
 
         val canRefresh get() = claim != null || renewalToken != null
 
-        /** Expiry in epoch seconds, read from `t=c2_3/v/<zone>/<videoId>/.<expiry>-<sig>`. */
         val expiresAt: Long
             get() {
                 val t = runCatching { URLDecoder.decode(query, "UTF-8") }.getOrDefault(query)
@@ -994,14 +1198,6 @@ class Idlix : MainAPI() {
         )
     }
 
-    /**
-     * The stream token is only on the master playlist URL, and the CDN refuses every other request
-     * without it (401). Variant playlists are listed as paths without a query, and init maps and
-     * segments sit on many unrelated hosts (`g3.<random>.website/v/z3/<videoId>/p/.../cover.jpg`).
-     * The token is scoped to the path (`t=c2_3/v/z3/<videoId>/.<expiry>-<sig>`), so add the
-     * master's query parameters to every request under the master's directory, on any host, and
-     * get a new token when it is about to run out or the CDN refuses it.
-     */
     override fun getVideoInterceptor(extractorLink: ExtractorLink): Interceptor? {
         val session = sessions[extractorLink.url] ?: run {
             val master = extractorLink.url.toHttpUrlOrNull() ?: return null
@@ -1026,11 +1222,6 @@ class Idlix : MainAPI() {
         return chain.proceed(session.sign(request, session.query))
     }
 
-    /**
-     * Gets a new master URL for [session] and takes its token. Requests run in parallel, so only one
-     * of them refreshes: [usedQuery] is the token a refused request carried (null for a refresh ahead
-     * of expiry); if the session already moved past it, there is nothing to do.
-     */
     private fun refreshStreamToken(session: StreamSession, usedQuery: String?): Boolean = synchronized(session) {
         if (usedQuery != null && session.query != usedQuery) return@synchronized true
         if (usedQuery == null && session.expiresAt - nowSec() >= TOKEN_REFRESH_MARGIN_SEC) return@synchronized true
@@ -1054,7 +1245,6 @@ class Idlix : MainAPI() {
 
     private suspend fun redeemStream(session: StreamSession): String? {
         session.claim?.let { claim -> postRedeem(session, claim)?.let { return it } }
-        // The claim ran out (redeem answers 410): renew it, then redeem the new one.
         val renewal = session.renewalToken ?: return null
         val payload = JSONObject().put("renewalToken", renewal)
         session.progressToken?.let { payload.put("progressToken", it) }
@@ -1157,27 +1347,6 @@ class Idlix : MainAPI() {
         // Requests logged while the WebView runs, to see how far the player got.
         private val TRACE_URL_REGEX = Regex("""/api/watch/|majorplay\.net/|challenges\.cloudflare\.com/""")
 
-        // Runs on every request the WebView makes.
-        // - The site's Turnstile widget only renders once its container is wider than 0 (later size
-        //   changes go through ResizeObserver and requestAnimationFrame, which never fire in a page
-        //   that is not shown). Two things keep it at 0 in the resolver's WebView: the WebView has
-        //   no size, and the resolver answers .css requests with an empty body, so the site's asset
-        //   check marks the page `nb-asset-failed`, whose inline rule hides every direct child of
-        //   body with `display: none !important` - including the Turnstile probe, which is portaled
-        //   into body. Give the container a fixed width and override that rule for the probe with a
-        //   more specific selector (1,1,3 against 1,1,2).
-        // - The player module also loads a CSS chunk; its failed load rejects the chunk
-        //   (ChunkLoadError) and the page shows an error instead of the player. Stop the error
-        //   from reaching the chunk loader and fire `load` on the link instead.
-        // - Wraps fetch to copy the claim response (claim, renewal token) and the redeem response
-        //   (master URL, subtitles), and hands them over in a request to SESSION_PATH. The site only
-        //   gets the redeem response after that request has gone out, so it arrives before the
-        //   master request.
-        // - Presses the hero play button, then the preroll skip button once its countdown ends
-        //   ("Lewati dalam 5 dtk" turns into "Lewati Iklan").
-        // - Returns a short state string for the log. When the state changes, it requests a .png
-        //   that the resolver answers locally (no network), only so this script runs again and the
-        //   new state reaches the log.
         private const val PLAYER_AUTOSTART_JS = """
             (function () {
                 if (!window.__csIdlixCss) {
