@@ -2,9 +2,7 @@ package com.indo
 
 import android.util.Log
 import android.webkit.CookieManager
-import android.webkit.WebView
 import com.lagradost.cloudstream3.*
-import com.lagradost.cloudstream3.SubtitleFile
 import com.lagradost.cloudstream3.network.CloudflareKiller
 import com.lagradost.cloudstream3.network.WebViewResolver
 import com.lagradost.cloudstream3.utils.ExtractorLink
@@ -12,12 +10,10 @@ import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.utils.Qualities
 import com.lagradost.cloudstream3.utils.newExtractorLink
 import com.lagradost.nicehttp.JsonAsString
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import kotlinx.coroutines.withContext
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.Interceptor
@@ -146,26 +142,6 @@ class Idlix : MainAPI() {
             }
         }
         val categories = JSONArray()
-        val releaseFirstSorts = JSONArray().apply {
-            val ordered = sorts.sortedByDescending { it.first == "release" }
-            ordered.forEach { (value, label) ->
-                put(JSONObject().put("value", value).put("label", label))
-            }
-        }
-        catalogues.forEach { (slug, v) ->
-            val itemSorts = when {
-                v.second.startsWith("path=") -> JSONArray()
-                v.second.contains("sort=release") -> releaseFirstSorts
-                else -> sortsArray
-            }
-            categories.put(
-                JSONObject()
-                    .put("id", slug)
-                    .put("name", v.first)
-                    .put("filters", JSONArray())
-                    .put("sorts", itemSorts)
-            )
-        }
         val networkOptions = JSONArray().apply {
             networks.forEach { (slug, label) ->
                 put(JSONObject().put("value", slug).put("label", label))
@@ -175,6 +151,7 @@ class Idlix : MainAPI() {
             .put("key", "network")
             .put("name", "Network")
             .put("options", networkOptions)
+        // Urutan Kategori: Networks, Anime, Korean Drama, Chinese Drama, Japanese Drama, Thai Drama
         categories.put(
             JSONObject()
                 .put("id", "network")
@@ -182,6 +159,17 @@ class Idlix : MainAPI() {
                 .put("filters", JSONArray().put(networkFilter))
                 .put("sorts", sortsArray)
         )
+        catalogues.forEach { (slug, v) ->
+            // Katalog Trending (path=) dan 5 network utama (network=) hanya tampil di beranda.
+            if (v.second.startsWith("path=") || v.second.startsWith("network=")) return@forEach
+            categories.put(
+                JSONObject()
+                    .put("id", slug)
+                    .put("name", v.first)
+                    .put("filters", JSONArray())
+                    .put("sorts", sortsArray)
+            )
+        }
         return categories.toString()
     }
 
@@ -202,6 +190,7 @@ class Idlix : MainAPI() {
             return@runBlocking newSearchResponseList(items.distinctBy { it.url }, false)
         }
         val chosen = parseChosenFilters(filtersJson)
+        val sort = chosen["sort"]?.takeIf { s -> sorts.any { it.first == s } } ?: "latest"
         val rawFilter = when (categoryId) {
             "network" -> {
                 val selectedNet = chosen["network"]
@@ -211,36 +200,13 @@ class Idlix : MainAPI() {
             }
             else -> {
                 catalogues.firstOrNull { it.first == categoryId }?.second?.second
+                    ?.takeUnless { it.startsWith("path=") || it.startsWith("network=") }
                     ?: throw ErrorLoadingException("Kategori tidak ditemukan: $categoryId")
             }
         }
         val label = if (categoryId == "network") "Networks"
         else catalogues.firstOrNull { it.first == categoryId }?.second?.first ?: categoryId
-        if (rawFilter.startsWith("path=")) {
-            if (page > 1) return@runBlocking newSearchResponseList(emptyList(), false)
-            val raw = rawFilter.removePrefix("path=")
-            val apiPath = raw.substringBefore("&")
-            val queryParams = raw.substringAfter("&", "")
-            val result = getApiSection(
-                name = label,
-                page = 1,
-                apiPath = apiPath,
-                extraQuery = queryParams,
-                defaultIsSeries = false,
-                limit = 15,
-                paginate = false,
-            )
-            return@runBlocking newSearchResponseList(result.section?.list.orEmpty().distinctBy { it.url }, false)
-        }
-        val explicitSort = chosen["sort"]?.takeIf { s -> sorts.any { it.first == s } }
-        val extraQuery = when {
-            explicitSort != null -> {
-                val base = rawFilter.replace(Regex("""(^|&)sort=[^&]*"""), "").trim('&')
-                "$base&sort=$explicitSort"
-            }
-            rawFilter.contains("sort=") -> rawFilter
-            else -> "$rawFilter&sort=latest"
-        }
+        val extraQuery = "$rawFilter&sort=$sort"
         val result = getApiSection(
             name = label,
             page = page.coerceAtLeast(1),
@@ -1026,18 +992,7 @@ class Idlix : MainAPI() {
                     )
                     val redeemJson = JSONObject(redeemResp.text)
                     streamUrl = redeemJson.optString("url", "").ifBlank { null }
-                    val subsArray = redeemJson.optJSONArray("subtitles")
-                    if (subsArray != null) {
-                        subtitles = (0 until subsArray.length()).mapNotNull { i ->
-                            val sub = subsArray.optJSONObject(i) ?: return@mapNotNull null
-                            val label = sub.optString("label").ifBlank { sub.optString("lang", "") }
-                            val langCode = sub.optString("lang", "")
-                            val path = sub.optString("path", "")
-                            if (label.isNotBlank() && path.isNotBlank() && isIndonesianOrEnglish(label, langCode)) {
-                                Pair(label, path)
-                            } else null
-                        }
-                    }
+                    subtitles = parseSubtitles(redeemJson.optJSONArray("subtitles"))
                 } catch (_: Exception) {}
 
                 if (streamUrl == null && !fullRedeemUrl.contains("majorplay.net")) {
@@ -1054,17 +1009,8 @@ class Idlix : MainAPI() {
                         )
                         val pentosJson = JSONObject(pentosResp.text)
                         streamUrl = pentosJson.optString("url", "").ifBlank { null }
-                        val subsArray = pentosJson.optJSONArray("subtitles")
-                        if (subsArray != null && subtitles.isEmpty()) {
-                            subtitles = (0 until subsArray.length()).mapNotNull { i ->
-                                val sub = subsArray.optJSONObject(i) ?: return@mapNotNull null
-                                val label = sub.optString("label").ifBlank { sub.optString("lang", "") }
-                                val langCode = sub.optString("lang", "")
-                                val path = sub.optString("path", "")
-                                if (label.isNotBlank() && path.isNotBlank() && isIndonesianOrEnglish(label, langCode)) {
-                                    Pair(label, path)
-                                } else null
-                            }
+                        if (subtitles.isEmpty()) {
+                            subtitles = parseSubtitles(pentosJson.optJSONArray("subtitles"))
                         }
                     } catch (_: Exception) {}
                 }
@@ -1114,7 +1060,6 @@ class Idlix : MainAPI() {
         var lastStatus = ""
         val sessionData = AtomicReference<JSONObject?>(null)
         return try {
-            if (DEBUG_WEBVIEW) withContext(Dispatchers.Main) { WebView.setWebContentsDebuggingEnabled(true) }
             val resolver = WebViewResolver(
                 interceptUrl = MASTER_URL_REGEX,
                 additionalUrls = listOf(TRACE_URL_REGEX, SESSION_URL_REGEX),
@@ -1164,16 +1109,14 @@ class Idlix : MainAPI() {
         }
     }
 
-    /** Hanya ambil subtitle Bahasa Indonesia dan English. */
-    private fun isIndonesianOrEnglish(label: String, lang: String): Boolean {
-        val l = label.trim().lowercase()
-        val c = lang.trim().lowercase()
-        if (c in setOf("id", "ind", "in", "en", "eng") ||
-            c.startsWith("id-") || c.startsWith("id_") ||
-            c.startsWith("en-") || c.startsWith("en_")
-        ) return true
-        if (l.contains("indonesia") || l.contains("english") || l.contains("inggris")) return true
-        return Regex("""\b(?:id|ind|indo|en|eng)\b""").containsMatchIn(l)
+    private fun parseSubtitles(subs: JSONArray?): List<Pair<String, String>> {
+        if (subs == null) return emptyList()
+        return (0 until subs.length()).mapNotNull { i ->
+            val sub = subs.optJSONObject(i) ?: return@mapNotNull null
+            val label = sub.optString("label").ifBlank { sub.optString("lang", "") }
+            val path = sub.optString("path", "")
+            if (label.isNotBlank() && path.isNotBlank()) label to path else null
+        }
     }
 
     private suspend fun emitSubtitles(
@@ -1183,13 +1126,7 @@ class Idlix : MainAPI() {
     ) {
         val subHeaders = mutableMapOf("Origin" to mainUrl, "Referer" to "$mainUrl/")
         if (!userAgent.isNullOrBlank()) subHeaders["User-Agent"] = userAgent
-        for (i in 0 until subs.length()) {
-            val sub = subs.optJSONObject(i) ?: continue
-            val label = sub.optString("label").ifBlank { sub.optString("lang") }
-            val langCode = sub.optString("lang", "")
-            val path = sub.optString("path")
-            if (label.isBlank() || path.isBlank()) continue
-            if (!isIndonesianOrEnglish(label, langCode)) continue
+        parseSubtitles(subs).forEach { (label, path) ->
             subtitleCallback(newSubtitleFile(label, if (path.startsWith("http")) path else fixUrl(path)) {
                 this.headers = subHeaders
             })
@@ -1246,18 +1183,13 @@ class Idlix : MainAPI() {
         @Volatile var query: String = masterUrl.encodedQuery.orEmpty()
         var lastRefreshAt = 0L
 
-        @Volatile var forcedExpiry: Long =
-            if (FORCE_REFRESH_AFTER_SEC > 0) System.currentTimeMillis() / 1000 + FORCE_REFRESH_AFTER_SEC
-            else Long.MAX_VALUE
-
         val canRefresh get() = claim != null || renewalToken != null
 
         val expiresAt: Long
             get() {
                 val t = runCatching { URLDecoder.decode(query, "UTF-8") }.getOrDefault(query)
-                val fromToken = Regex("""/\.(\d{9,11})-""").find(t)?.groupValues?.get(1)?.toLongOrNull()
+                return Regex("""/\.(\d{9,11})-""").find(t)?.groupValues?.get(1)?.toLongOrNull()
                     ?: Long.MAX_VALUE
-                return minOf(fromToken, forcedExpiry)
             }
 
         fun covers(url: HttpUrl) = url.encodedPath.startsWith(pathPrefix) && url.queryParameter("t") == null
@@ -1330,7 +1262,6 @@ class Idlix : MainAPI() {
         val newPrefix = newUrl.encodedPath.substringBeforeLast("/") + "/"
         if (newPrefix != session.pathPrefix) Log.d(TAG, "token refresh moved the stream to $newPrefix")
         session.query = newUrl.encodedQuery.orEmpty()
-        session.forcedExpiry = Long.MAX_VALUE
         Log.d(TAG, "stream token refreshed, expires at ${session.expiresAt}")
         true
     }
@@ -1420,15 +1351,8 @@ class Idlix : MainAPI() {
         private val BACKUP_HOSTS = listOf("idlixian.com", "idlix.com")
         private const val MAIN_URL_CHECK_MS = 30 * 60 * 1000L
 
-        // Lets the hidden WebView be inspected over adb (chrome://inspect) while testing.
-        private const val DEBUG_WEBVIEW = false
-
         // Get a new stream token this long before the current one runs out.
         private const val TOKEN_REFRESH_MARGIN_SEC = 120L
-
-        // For testing the token refresh: the first token is treated as running out this many
-        // seconds after the stream starts (0 = off).
-        private const val FORCE_REFRESH_AFTER_SEC = 0L
 
         // Request the injected script makes to hand the claim/redeem data to the extension.
         private const val SESSION_PATH = "/__cs_session.png"
