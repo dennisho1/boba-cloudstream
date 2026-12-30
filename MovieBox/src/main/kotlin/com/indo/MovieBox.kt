@@ -40,16 +40,16 @@ class MovieBox : MainAPI() {
 
     // "rank:<id>" = a curated ranking list from the site's home page.
     // "filter:<tabId>|<country>|<genre>|<sort>|<year>|<subjectTypes>" = the site's category filter
-    // (tabId 2 = movies, 5 = series). "Latest" sorts by release date; "Drama"/"Anime" genres keep
-    // out the short clips that otherwise flood the newest items. Year "now" = the current year.
+    // (tabId 2 = movies, 5 = series). Note: API currently only returns items for sort "Hottest"/"ForYou".
+    // Year "now" = the current year.
     override val mainPage = mainPageOf(
         "rank:872031290915189720" to "Trending",
         "rank:4019055174353407000" to "Baru Ditambahkan",
-        "filter:5|Korea|Drama|Latest|All|2" to "Drakor Terbaru",
-        "filter:5|China|Drama|Latest|All|2" to "Drachin Terbaru",
-        "filter:5|Indonesia|Drama|Latest|All|2" to "Series Indonesia Terbaru",
-        "filter:5|United States|Drama|Latest|All|1,2" to "Western Terbaru",
-        "filter:5|All|Anime|Latest|All|1,2" to "Anime Terbaru",
+        "filter:5|Korea|Drama|Hottest|All|2" to "Drakor Terbaru",
+        "filter:5|China|Drama|Hottest|All|2" to "Drachin Terbaru",
+        "filter:5|Indonesia|Drama|Hottest|All|2" to "Series Indonesia Terbaru",
+        "filter:5|United States|Drama|Hottest|All|1,2" to "Western Terbaru",
+        "filter:5|All|Anime|Hottest|All|1,2" to "Anime Terbaru",
         "filter:2|All|All|Hottest|now|1" to "Film Populer Tahun Ini",
         "filter:2|Indonesia|All|Hottest|All|1" to "Film Indonesia",
         "rank:4380734070238626200" to "K-Drama: New Release",
@@ -166,7 +166,9 @@ class MovieBox : MainAPI() {
     private fun toSubjectList(raw: String): List<Map<String, Any?>> {
         val root = tryParseJson<Map<String, Any?>>(raw) ?: return emptyList()
         val data = root["data"] as? Map<*, *> ?: return emptyList()
-        val list = data["subjectList"] as? List<*> ?: return emptyList()
+        val list = (data["subjectList"] as? List<*>)
+            ?: (data["items"] as? List<*>)
+            ?: return emptyList()
         return list.mapNotNull { it as? Map<String, Any?> }
     }
 
