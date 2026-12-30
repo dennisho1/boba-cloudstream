@@ -563,7 +563,7 @@ class Idlix : MainAPI() {
                                 country == "KR" || origLang in setOf("ko", "zh", "th", "ja") -> TvType.AsianDrama
                                 else -> TvType.TvSeries
                             }
-                            val response = newTvSeriesLoadResponse(title, url, type, episodes) {
+                            return newTvSeriesLoadResponse(title, url, type, episodes) {
                                 posterUrl = poster
                                 backgroundPosterUrl = backdrop
                                 this.plot = plot
@@ -575,8 +575,6 @@ class Idlix : MainAPI() {
                                 if (actors.isNotEmpty()) this.actors = actors
                                 siteTrailer(seriesJson)?.let { trailers.add(TrailerData(it, null, false)) }
                             }
-                            TmdbHelper.enrich(response, isMovie = false)
-                            return response
                         }
                     }
                 } else {
@@ -600,7 +598,7 @@ class Idlix : MainAPI() {
                         val tags = extractGenres(movieJson)
                         val movieId = movieJson.optStringOrNull("id")
                         val movieData = url + (if (movieId != null) "#movieId=$movieId" else "")
-                        val response = newMovieLoadResponse(title, url, TvType.Movie, movieData) {
+                        return newMovieLoadResponse(title, url, TvType.Movie, movieData) {
                             posterUrl = poster
                             backgroundPosterUrl = backdrop
                             this.plot = plot
@@ -612,8 +610,6 @@ class Idlix : MainAPI() {
                             if (actors.isNotEmpty()) this.actors = actors
                             siteTrailer(movieJson)?.let { trailers.add(TrailerData(it, null, false)) }
                         }
-                        TmdbHelper.enrich(response, isMovie = true)
-                        return response
                     }
                 } else {
                     Log.d(TAG, "load movie API answered ${movieResp.code} for $slug")
@@ -650,7 +646,7 @@ class Idlix : MainAPI() {
         val voteAvg = Regex("\"voteAverage\":\"?([0-9.]+)\"?").find(html)?.groupValues?.getOrNull(1)?.toDoubleOrNull()
         val score = Score.from10(voteAvg)
 
-        val response = if (isSeries) {
+        return if (isSeries) {
             val episodeUrls = mutableListOf<Episode>()
             Regex("""/series/[^/]+/season/(\d+)/episode/(\d+)""").findAll(html).forEach { m ->
                 val seasonNum = m.groupValues[1].toIntOrNull() ?: 1
@@ -664,19 +660,24 @@ class Idlix : MainAPI() {
                 }
             }
             val distinctEpisodes = episodeUrls
-                .distinctBy { it.data }
                 .distinctBy { "${it.season}-${it.episode}" }
                 .sortedWith(compareBy({ it.season ?: 0 }, { it.episode ?: 0 }))
             newTvSeriesLoadResponse(title, url, TvType.TvSeries, distinctEpisodes) {
-                posterUrl = poster; plot = description; this.tags = tags; this.year = year; this.score = score
+                posterUrl = poster
+                plot = description
+                this.tags = tags
+                this.year = year
+                this.score = score
             }
         } else {
             newMovieLoadResponse(title, url, TvType.Movie, url) {
-                posterUrl = poster; plot = description; this.tags = tags; this.year = year; this.score = score
+                posterUrl = poster
+                plot = description
+                this.tags = tags
+                this.year = year
+                this.score = score
             }
         }
-        TmdbHelper.enrich(response, isMovie = !isSeries)
-        return response
     }
 
     private suspend fun parseSeriesEpisodes(slug: String, seriesJson: JSONObject): List<Episode> {
