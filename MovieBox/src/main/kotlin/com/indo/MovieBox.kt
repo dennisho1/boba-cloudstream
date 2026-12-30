@@ -65,7 +65,6 @@ class MovieBox : MainAPI() {
     )
 
     private val trendingSeries = listOf(
-        "4809349160627587984" to "All",
         "4380734070238626200" to "K-Drama",
         "5283462032510044280" to "Indo Drama",
         "8624142774394406504" to "C-Drama",
@@ -81,7 +80,6 @@ class MovieBox : MainAPI() {
     )
 
     private val trendingMovies = listOf(
-        "8821254238245470240" to "All",
         "6528093688173053896" to "Indonesia",
         "997144265920760504" to "Hollywood",
         "4230655749032234008" to "Other Asian",
@@ -93,6 +91,9 @@ class MovieBox : MainAPI() {
         "3770510954220470720" to "Family",
         "115536228191297832" to "Global Horror",
     )
+
+    private val defaultTrendingSeriesId = "4809349160627587984"
+    private val defaultTrendingMoviesId = "8821254238245470240"
 
     /**
      * Kontrak kategori untuk aplikasi klien yang mendukung `cs3engine.categories`
@@ -154,15 +155,15 @@ class MovieBox : MainAPI() {
             val items = if (page <= 1) search(trimmedQuery) else emptyList()
             return@runBlocking newSearchResponseList(items.distinctBy { it.url }, false)
         }
-        val list = when (categoryId) {
-            "trending-series" -> trendingSeries
-            "trending-movies" -> trendingMovies
+        val (list, defaultId) = when (categoryId) {
+            "trending-series" -> trendingSeries to defaultTrendingSeriesId
+            "trending-movies" -> trendingMovies to defaultTrendingMoviesId
             else -> throw ErrorLoadingException("Kategori tidak ditemukan: $categoryId")
         }
         val chosen = parseChosenFilters(filtersJson)
         val rankingId = chosen["ranking"]
             ?.takeIf { id -> list.any { it.first == id } }
-            ?: list.first().first
+            ?: defaultId
         val currentPage = page.coerceAtLeast(1)
         val raw = apiGetWithToken("/wefeed-h5api-bff/ranking-list/content?id=$rankingId&page=$currentPage&perPage=24")
         val items = toSubjectList(raw)
