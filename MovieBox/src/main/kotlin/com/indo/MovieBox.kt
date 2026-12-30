@@ -8,6 +8,8 @@ import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.utils.Qualities
 import com.lagradost.cloudstream3.utils.newExtractorLink
 import com.lagradost.nicehttp.JsonAsString
+import kotlinx.coroutines.runBlocking
+import org.json.JSONArray
 import org.json.JSONObject
 import java.util.Calendar
 import java.util.Locale
@@ -61,6 +63,132 @@ class MovieBox : MainAPI() {
         "rank:5549742004948601072" to "Dubbing Indonesia",
         "rank:5848753831881965888" to "Horor Indonesia",
     )
+
+    private val trendingSeries = listOf(
+        "4809349160627587984" to "All",
+        "4380734070238626200" to "K-Drama",
+        "5283462032510044280" to "Indo Drama",
+        "8624142774394406504" to "C-Drama",
+        "8617025562613270856" to "Anime",
+        "1164329479448281992" to "Thai-Drama",
+        "5307082080063488480" to "Western",
+        "5720220657917522824" to "Reality",
+        "4133256925603588432" to "J-Drama",
+        "1458805601336804584" to "Malay Drama",
+        "9074502099328815672" to "Romance",
+        "356843563721936608" to "Action",
+        "6110262456431923480" to "Mystery",
+    )
+
+    private val trendingMovies = listOf(
+        "8821254238245470240" to "All",
+        "6528093688173053896" to "Indonesia",
+        "997144265920760504" to "Hollywood",
+        "4230655749032234008" to "Other Asian",
+        "7132534597631837112" to "Animation",
+        "5848753831881965888" to "Horror",
+        "2117365787374534736" to "Malaysia",
+        "5863917898430924656" to "Action",
+        "7267828779190834440" to "Romance",
+        "3770510954220470720" to "Family",
+        "115536228191297832" to "Global Horror",
+    )
+
+    /**
+     * Kontrak kategori untuk aplikasi klien yang mendukung `cs3engine.categories`
+     * (seperti SkyStream Dev / StreamLah), menghasilkan baris pill "Kategori" di atas beranda.
+     * Dipanggil lewat reflection sehingga harus public & non-suspending.
+     */
+    fun csCategories(): String {
+        fun buildOptions(list: List<Pair<String, String>>) = JSONArray().apply {
+            list.forEach { (id, label) ->
+                put(JSONObject().put("value", id).put("label", label))
+            }
+        }
+        val categories = JSONArray()
+        categories.put(
+            JSONObject()
+                .put("id", "trending-series")
+                .put("name", "Trending Series")
+                .put(
+                    "filters",
+                    JSONArray().put(
+                        JSONObject()
+                            .put("key", "ranking")
+                            .put("name", "Kategori")
+                            .put("options", buildOptions(trendingSeries))
+                    )
+                )
+                .put("sorts", JSONArray())
+        )
+        categories.put(
+            JSONObject()
+                .put("id", "trending-movies")
+                .put("name", "Trending Movie")
+                .put(
+                    "filters",
+                    JSONArray().put(
+                        JSONObject()
+                            .put("key", "ranking")
+                            .put("name", "Kategori")
+                            .put("options", buildOptions(trendingMovies))
+                    )
+                )
+                .put("sorts", JSONArray())
+        )
+        return categories.toString()
+    }
+
+    /**
+     * Mengambil satu halaman dari menu Kategori (`cs3engine.categories`).
+     * Dipanggil lewat reflection sehingga harus public & non-suspending.
+     */
+    fun csCategoryPage(
+        categoryId: String,
+        filtersJson: String,
+        query: String,
+        page: Int,
+    ): SearchResponseList = runBlocking {
+        val trimmedQuery = query.trim()
+        if (trimmedQuery.isNotEmpty()) {
+            val items = if (page <= 1) search(trimmedQuery) else emptyList()
+            return@runBlocking newSearchResponseList(items.distinctBy { it.url }, false)
+        }
+        val list = when (categoryId) {
+            "trending-series" -> trendingSeries
+            "trending-movies" -> trendingMovies
+            else -> throw ErrorLoadingException("Kategori tidak ditemukan: $categoryId")
+        }
+        val chosen = parseChosenFilters(filtersJson)
+        val rankingId = chosen["ranking"]
+            ?.takeIf { id -> list.any { it.first == id } }
+            ?: list.first().first
+        val currentPage = page.coerceAtLeast(1)
+        val raw = apiGetWithToken("/wefeed-h5api-bff/ranking-list/content?id=$rankingId&page=$currentPage&perPage=24")
+        val items = toSubjectList(raw)
+            .filter { isSafeSubject(it) }
+            .mapNotNull { toSearchResponseFromSubject(it) }
+            .distinctBy { it.url }
+        val pager = (tryParseJson<Map<String, Any?>>(raw)?.get("data") as? Map<*, *>)
+            ?.get("pager") as? Map<*, *>
+        val hasNext = (pager?.get("hasMore") as? Boolean) ?: items.isNotEmpty()
+        newSearchResponseList(items, hasNext && items.isNotEmpty())
+    }
+
+    private fun parseChosenFilters(filtersJson: String): Map<String, String> = try {
+        val obj = JSONObject(filtersJson.ifBlank { "{}" })
+        val out = LinkedHashMap<String, String>()
+        val keys = obj.keys()
+        while (keys.hasNext()) {
+            val key = keys.next()
+            if (obj.isNull(key)) continue
+            val value = obj.optString(key, "").trim()
+            if (value.isNotEmpty()) out[key] = value
+        }
+        out
+    } catch (_: Exception) {
+        emptyMap()
+    }
 
     private val baseHeaders = mapOf(
         "Accept" to "application/json",
