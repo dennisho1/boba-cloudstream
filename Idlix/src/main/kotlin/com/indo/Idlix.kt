@@ -55,7 +55,7 @@ class Idlix : MainAPI() {
      * Format: slug to (label to queryFilter)
      */
     private val catalogues = listOf(
-        "trending-24h" to ("Trending Now" to "path=api/trending/top&limit=15&period=24h"),
+        "trending-24h" to ("Trending 24h" to "path=api/trending/top&limit=15&period=24h"),
         "trending-id-24h" to ("Trending Indonesia" to "path=api/trending/top&limit=15&period=24h&country=ID"),
         "anime" to ("Anime" to "genre=animation&country=JP&language=ja"),
         "korean-drama" to ("Korean Drama" to "genre=drama&country=KR&language=ko"),
@@ -747,6 +747,10 @@ class Idlix : MainAPI() {
     ): Boolean {
         ensureMainUrl()
         if (tryLoadFromApi(data, subtitleCallback, callback)) return true
+        if (PlayWindow.canShow()) {
+            PlayWindow.loginOnce("$mainUrl/")
+            if (tryLoadFromApi(data, subtitleCallback, callback)) return true
+        }
         if (tryLoadFromWebView(data, subtitleCallback, callback)) return true
 
         var found = false
