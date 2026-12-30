@@ -45,10 +45,23 @@ class Idlix : MainAPI() {
     // A getter, so the Referer follows mainUrl when the domain moves.
     private val apiHeaders
         get() = mapOf(
-            "User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36",
+            "User-Agent" to USER_AGENT,
             "Accept" to "application/json",
             "Referer" to "$mainUrl/"
         )
+
+    private fun jsonHeaders(
+        referer: String = "$mainUrl/",
+        userAgent: String? = USER_AGENT,
+        cookie: String? = null,
+    ): Map<String, String> = buildMap {
+        put("Accept", "application/json")
+        put("Content-Type", "application/json")
+        put("Origin", mainUrl)
+        put("Referer", referer)
+        if (!userAgent.isNullOrBlank()) put("User-Agent", userAgent)
+        if (!cookie.isNullOrBlank()) put("Cookie", cookie)
+    }
 
     /**
      * Katalog halaman (/anime, /korean-drama, ...) sebagai filter /api/browse.
@@ -119,10 +132,10 @@ class Idlix : MainAPI() {
     override val mainPage = buildList {
         add(MainPageData("Recently Added Movies", "movies"))
         add(MainPageData("Recently Added Series", "series"))
-        catalogues.forEach { (_, v) ->
+        catalogues.forEach { (slug, v) ->
             val filter = v.second
             val dataKey = when {
-                filter.startsWith("path=") -> filter
+                filter.startsWith("path=") -> slug
                 filter.contains("sort=") -> "browse&$filter"
                 else -> "browse&$filter&sort=latest"
             }
@@ -284,9 +297,12 @@ class Idlix : MainAPI() {
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
         ensureMainUrl()
         val dataKey = request.data
+        val rawPath = catalogues.firstOrNull { it.first == dataKey }?.second?.second
+            ?.takeIf { it.startsWith("path=") }
+            ?: dataKey.takeIf { it.startsWith("path=") }
         val target = when {
-            dataKey.startsWith("path=") -> {
-                val raw = dataKey.removePrefix("path=")
+            rawPath != null -> {
+                val raw = rawPath.removePrefix("path=")
                 val apiPath = raw.substringBefore("&")
                 val queryParams = raw.substringAfter("&", "")
                 BrowseTarget(apiPath, queryParams, defaultIsSeries = false, limit = 15, paginate = false)
@@ -380,36 +396,7 @@ class Idlix : MainAPI() {
         val isBrowse = apiPath.contains("browse")
         val items = (0 until data.length()).mapNotNull { i ->
             val item = data.optJSONObject(i) ?: return@mapNotNull null
-            val slug = item.optString("slug", "")
-            val title = item.optString("title", "")
-            if (slug.isBlank() || title.isBlank()) return@mapNotNull null
-            val posterPath = item.optString("posterPath", "")
-            val poster = if (posterPath.isNotBlank()) "https://image.tmdb.org/t/p/w500$posterPath" else null
-            val voteAvg = item.opt("voteAverage").let { v ->
-                when (v) {
-                    is Number -> v.toDouble()
-                    is String -> v.toDoubleOrNull()
-                    else -> null
-                }
-            }
-            val contentType = item.optString("contentType", "")
-            val isSeries = when {
-                contentType.equals("movie", ignoreCase = true) -> false
-                contentType.isNotBlank() -> true
-                isBrowse -> true
-                else -> defaultIsSeries
-            }
-            val year = yearOf(item, isSeries)
-            val href = if (isSeries) "/series/$slug" else "/movie/$slug"
-            if (isSeries) {
-                newTvSeriesSearchResponse(title, fixUrl(href), TvType.TvSeries) {
-                    this.posterUrl = poster; this.score = Score.from10(voteAvg); this.year = year
-                }
-            } else {
-                newMovieSearchResponse(title, fixUrl(href), TvType.Movie) {
-                    this.posterUrl = poster; this.score = Score.from10(voteAvg); this.year = year
-                }
-            }
+            parseSearchResponse(item, defaultIsSeries = defaultIsSeries, fallbackToSeriesOnBlank = isBrowse)
         }
         val distinctItems = items.distinctBy { it.url }
         val pagination = json?.optJSONObject("pagination")
@@ -454,39 +441,61 @@ class Idlix : MainAPI() {
         // Kosong sah (HTTP 200, results kosong) tetap kosong.
         return (0 until data.length()).mapNotNull { i ->
             val item = data.optJSONObject(i) ?: return@mapNotNull null
-            val slug = item.optString("slug", "")
-            val title = item.optString("title", "")
-            if (slug.isBlank() || title.isBlank()) return@mapNotNull null
-            val posterPath = item.optString("posterPath", "")
-            val poster = if (posterPath.isNotBlank()) "https://image.tmdb.org/t/p/w500$posterPath" else null
-            val contentType = item.optString("contentType", "movie")
-            val voteAvg = item.opt("voteAverage").let { v ->
-                when (v) {
-                    is Number -> v.toDouble()
-                    is String -> v.toDoubleOrNull()
-                    else -> null
-                }
-            }
-            val isSeries = contentType == "tv_series"
-            val year = yearOf(item, isSeries)
-            val href = if (isSeries) "/series/$slug" else "/movie/$slug"
-            if (isSeries)
-                newTvSeriesSearchResponse(title, fixUrl(href), TvType.TvSeries) {
-                    this.posterUrl = poster; this.score = Score.from10(voteAvg); this.year = year
-                }
-            else
-                newMovieSearchResponse(title, fixUrl(href), TvType.Movie) {
-                    this.posterUrl = poster; this.score = Score.from10(voteAvg); this.year = year
-                }
+            parseSearchResponse(item, defaultIsSeries = false, fallbackToSeriesOnBlank = false)
         }.distinctBy { it.url }
+    }
+
+    private fun parseSearchResponse(
+        item: JSONObject,
+        defaultIsSeries: Boolean,
+        fallbackToSeriesOnBlank: Boolean,
+    ): SearchResponse? {
+        val slug = item.optStringOrNull("slug") ?: return null
+        val title = item.optStringOrNull("title") ?: return null
+        val poster = tmdbImageUrl(item.optStringOrNull("posterPath"))
+        val voteAvg = item.optDoubleOrNull("voteAverage")
+        val contentType = item.optStringOrNull("contentType")
+        val isSeries = when {
+            contentType.equals("movie", ignoreCase = true) -> false
+            contentType != null -> true
+            fallbackToSeriesOnBlank -> true
+            else -> defaultIsSeries
+        }
+        val year = yearOf(item, isSeries)
+        val href = fixUrl(if (isSeries) "/series/$slug" else "/movie/$slug")
+        return if (isSeries) {
+            newTvSeriesSearchResponse(title, href, TvType.TvSeries) {
+                this.posterUrl = poster
+                this.score = Score.from10(voteAvg)
+                this.year = year
+            }
+        } else {
+            newMovieSearchResponse(title, href, TvType.Movie) {
+                this.posterUrl = poster
+                this.score = Score.from10(voteAvg)
+                this.year = year
+            }
+        }
+    }
+
+    private fun tmdbImageUrl(path: String?, size: String = "w500"): String? {
+        val cleaned = path?.trim()?.takeIf { it.isNotEmpty() && !it.equals("null", true) } ?: return null
+        return if (cleaned.startsWith("http")) cleaned else "https://image.tmdb.org/t/p/$size$cleaned"
+    }
+
+    private fun extractGenres(json: JSONObject): List<String> {
+        val genresArray = json.optJSONArray("genres") ?: return emptyList()
+        return (0 until genresArray.length()).mapNotNull { i ->
+            genresArray.optJSONObject(i)?.optStringOrNull("name")
+        }
     }
 
     /** Tahun dari releaseDate (film) / firstAirDate (serial) pada item API. */
     private fun yearOf(item: JSONObject, isSeries: Boolean): Int? {
         val primary = if (isSeries) "firstAirDate" else "releaseDate"
         val secondary = if (isSeries) "releaseDate" else "firstAirDate"
-        return item.optString(primary, "").take(4).toIntOrNull()
-            ?: item.optString(secondary, "").take(4).toIntOrNull()
+        return item.optStringOrNull(primary)?.take(4)?.toIntOrNull()
+            ?: item.optStringOrNull(secondary)?.take(4)?.toIntOrNull()
     }
 
     /**
@@ -499,24 +508,20 @@ class Idlix : MainAPI() {
         json.optJSONArray("cast")?.let { cast ->
             for (i in 0 until cast.length()) {
                 val c = cast.optJSONObject(i) ?: continue
-                val actorName = c.optString("name", "").ifBlank { null } ?: continue
-                val profilePath = c.optString("profilePath", "").ifBlank { null }
-                    ?: c.optString("profile_path", "").ifBlank { null }
-                val photo = when {
-                    profilePath == null -> null
-                    profilePath.startsWith("http") -> profilePath
-                    else -> "https://image.tmdb.org/t/p/w500$profilePath"
-                }
+                val actorName = c.optStringOrNull("name") ?: continue
+                val profilePath = c.optStringOrNull("profilePath")
+                    ?: c.optStringOrNull("profile_path")
+                val photo = tmdbImageUrl(profilePath)
                 actors.add(
                     ActorData(
                         actor = Actor(actorName, photo),
-                        roleString = c.optString("character", "").ifBlank { null }
+                        roleString = c.optStringOrNull("character")
                     )
                 )
             }
         }
-        val director = json.optString("director", "").ifBlank { null }
-            ?: json.optJSONObject("director")?.optString("name", "")?.ifBlank { null }
+        val director = json.optStringOrNull("director")
+            ?: json.optJSONObject("director")?.optStringOrNull("name")
         if (director != null && actors.none { it.actor.name == director }) {
             actors.add(ActorData(actor = Actor(director, null), roleString = "Sutradara"))
         }
@@ -525,8 +530,7 @@ class Idlix : MainAPI() {
 
     /** Trailer dari trailerUrl API sendiri, hanya bila berupa URL. */
     private fun siteTrailer(json: JSONObject): String? =
-        json.optString("trailerUrl", "").ifBlank { null }
-            ?.takeIf { it.startsWith("http") }
+        json.optStringOrNull("trailerUrl")?.takeIf { it.startsWith("http") }
 
     override suspend fun load(url: String): LoadResponse {
         ensureMainUrl()
@@ -540,147 +544,83 @@ class Idlix : MainAPI() {
         if (isSeries) {
             try {
                 val seriesResp = app.get("$mainUrl/api/series/$slug", headers = apiHeaders, interceptor = cfKiller, timeout = 25L)
-                val seriesJson = JSONObject(seriesResp.text)
-                val title = seriesJson.optString("title", "").ifBlank { null }
-                if (title != null) {
-                    val posterPath = seriesJson.optString("posterPath", "")
-                    val poster = if (posterPath.isNotBlank()) "https://image.tmdb.org/t/p/w500$posterPath" else null
-                    val backdropPath = seriesJson.optString("backdropPath", "")
-                    val backdrop = if (backdropPath.isNotBlank()) "https://image.tmdb.org/t/p/original$backdropPath" else null
-                    val plot = seriesJson.optString("overview", "").ifBlank { null }
-                    val year = seriesJson.optString("firstAirDate", "").take(4).toIntOrNull()
-                    val score = Score.from10(seriesJson.opt("voteAverage").let { v ->
-                        when (v) {
-                            is Number -> v.toDouble()
-                            is String -> v.toDoubleOrNull()
-                            else -> null
-                        }
-                    })
-                    val genresArray = seriesJson.optJSONArray("genres")
-                    val tags = if (genresArray != null) {
-                        (0 until genresArray.length()).mapNotNull { i ->
-                            genresArray.optJSONObject(i)?.optString("name", "")?.ifBlank { null }
-                        }
-                    } else emptyList()
-
-                    val episodeUrls = mutableListOf<Episode>()
-                    val seasonsArray = seriesJson.optJSONArray("seasons")
-                    val defaultSeason = seriesJson.optJSONObject("defaultSeason")
-                    val defaultSeasonNum = defaultSeason?.optInt("seasonNumber", 1) ?: 1
-
-                    if (seasonsArray != null && seasonsArray.length() > 0) {
-                        for (i in 0 until seasonsArray.length()) {
-                            val sObj = seasonsArray.optJSONObject(i) ?: continue
-                            val sNum = sObj.optInt("seasonNumber", i + 1)
-                            val episodesArray = if (sNum == defaultSeasonNum && defaultSeason != null) {
-                                defaultSeason.optJSONArray("episodes")
-                            } else {
-                                try {
-                                    val sResp = app.get("$mainUrl/api/series/$slug/season/$sNum", headers = apiHeaders, interceptor = cfKiller, timeout = 25L)
-                                    val sJson = JSONObject(sResp.text)
-                                    sJson.optJSONObject("season")?.optJSONArray("episodes")
-                                } catch (_: Exception) { null }
+                if (seriesResp.code in 200..299) {
+                    val seriesJson = JSONObject(seriesResp.text)
+                    val title = seriesJson.optStringOrNull("title")
+                    if (title != null) {
+                        val poster = tmdbImageUrl(seriesJson.optStringOrNull("posterPath"))
+                        val backdrop = tmdbImageUrl(seriesJson.optStringOrNull("backdropPath"), "original")
+                        val plot = seriesJson.optStringOrNull("overview")
+                        val year = yearOf(seriesJson, isSeries = true)
+                        val score = Score.from10(seriesJson.optDoubleOrNull("voteAverage"))
+                        val tags = extractGenres(seriesJson)
+                        val episodes = parseSeriesEpisodes(slug, seriesJson)
+                        if (episodes.isNotEmpty()) {
+                            val origLang = seriesJson.optStringOrNull("originalLanguage")
+                            val country = seriesJson.optStringOrNull("country")
+                            val type = when {
+                                origLang == "ja" && tags.any { it.equals("Animation", ignoreCase = true) } -> TvType.Anime
+                                country == "KR" || origLang in setOf("ko", "zh", "th", "ja") -> TvType.AsianDrama
+                                else -> TvType.TvSeries
                             }
-                            if (episodesArray != null) {
-                                for (j in 0 until episodesArray.length()) {
-                                    val ep = episodesArray.optJSONObject(j) ?: continue
-                                    val epNum = ep.optInt("episodeNumber", 0)
-                                    val epId = ep.optString("id", "")
-                                    if (epNum > 0) {
-                                        val epName = ep.optString("name").takeIf { it.isNotBlank() && !it.equals("null", true) }
-                                            ?: ep.optString("title").takeIf { it.isNotBlank() && !it.equals("null", true) }
-                                            ?: "S${sNum}E$epNum"
-                                        val stillPath = ep.optString("stillPath", "").takeIf { it.isNotBlank() && !it.equals("null", true) }.orEmpty()
-                                        val still = if (stillPath.isNotBlank()) "https://image.tmdb.org/t/p/w500$stillPath" else null
-                                        val epUrl = fixUrl("/series/$slug/season/$sNum/episode/$epNum") + (if (epId.isNotBlank()) "#episodeId=$epId" else "")
-                                        episodeUrls.add(newEpisode(epUrl) {
-                                            this.name = epName
-                                            this.episode = epNum
-                                            this.season = sNum
-                                            this.posterUrl = still
-                                            this.description =
-                                                ep.optString("overview", "").ifBlank { null }
-                                            this.runTime =
-                                                ep.optInt("runtime", 0).takeIf { it > 0 }
-                                        })
-                                    }
-                                }
+                            val response = newTvSeriesLoadResponse(title, url, type, episodes) {
+                                posterUrl = poster
+                                backgroundPosterUrl = backdrop
+                                this.plot = plot
+                                this.tags = tags
+                                this.year = year
+                                this.score = score
+                                this.duration = seriesJson.optInt("runtime", 0).takeIf { it > 0 }
+                                val actors = siteActors(seriesJson)
+                                if (actors.isNotEmpty()) this.actors = actors
+                                siteTrailer(seriesJson)?.let { trailers.add(TrailerData(it, null, false)) }
                             }
+                            TmdbHelper.enrich(response, isMovie = false)
+                            return response
                         }
                     }
-                    if (episodeUrls.isNotEmpty()) {
-                        val distinctEpisodes = episodeUrls.distinctBy { it.data }
-                        val type = if (
-                            seriesJson.optString("country") == "KR" ||
-                            seriesJson.optString("originalLanguage") in setOf("ko", "zh", "th", "ja")
-                        ) TvType.AsianDrama else TvType.TvSeries
-                        val response = newTvSeriesLoadResponse(title, url, type, distinctEpisodes) {
+                } else {
+                    Log.d(TAG, "load series API answered ${seriesResp.code} for $slug")
+                }
+            } catch (e: Exception) {
+                Log.d(TAG, "load series API failed for $slug: $e")
+            }
+        } else {
+            try {
+                val movieResp = app.get("$mainUrl/api/movies/$slug", headers = apiHeaders, interceptor = cfKiller, timeout = 25L)
+                if (movieResp.code in 200..299) {
+                    val movieJson = JSONObject(movieResp.text)
+                    val title = movieJson.optStringOrNull("title")
+                    if (title != null) {
+                        val poster = tmdbImageUrl(movieJson.optStringOrNull("posterPath"))
+                        val backdrop = tmdbImageUrl(movieJson.optStringOrNull("backdropPath"), "original")
+                        val plot = movieJson.optStringOrNull("overview")
+                        val year = yearOf(movieJson, isSeries = false)
+                        val score = Score.from10(movieJson.optDoubleOrNull("voteAverage"))
+                        val tags = extractGenres(movieJson)
+                        val movieId = movieJson.optStringOrNull("id")
+                        val movieData = url + (if (movieId != null) "#movieId=$movieId" else "")
+                        val response = newMovieLoadResponse(title, url, TvType.Movie, movieData) {
                             posterUrl = poster
                             backgroundPosterUrl = backdrop
                             this.plot = plot
                             this.tags = tags
                             this.year = year
                             this.score = score
-                            this.duration =
-                                seriesJson.optInt("runtime", 0).takeIf { it > 0 }
-                            val actors = siteActors(seriesJson)
+                            this.duration = movieJson.optInt("runtime", 0).takeIf { it > 0 }
+                            val actors = siteActors(movieJson)
                             if (actors.isNotEmpty()) this.actors = actors
-                            siteTrailer(seriesJson)?.let {
-                                trailers.add(TrailerData(it, null, false))
-                            }
+                            siteTrailer(movieJson)?.let { trailers.add(TrailerData(it, null, false)) }
                         }
-                        TmdbHelper.enrich(response, isMovie = false)
+                        TmdbHelper.enrich(response, isMovie = true)
                         return response
                     }
+                } else {
+                    Log.d(TAG, "load movie API answered ${movieResp.code} for $slug")
                 }
-            } catch (_: Exception) {}
-        } else {
-            try {
-                val movieResp = app.get("$mainUrl/api/movies/$slug", headers = apiHeaders, interceptor = cfKiller, timeout = 25L)
-                val movieJson = JSONObject(movieResp.text)
-                val title = movieJson.optString("title", "").ifBlank { null }
-                if (title != null) {
-                    val posterPath = movieJson.optString("posterPath", "")
-                    val poster = if (posterPath.isNotBlank()) "https://image.tmdb.org/t/p/w500$posterPath" else null
-                    val backdropPath = movieJson.optString("backdropPath", "")
-                    val backdrop = if (backdropPath.isNotBlank()) "https://image.tmdb.org/t/p/original$backdropPath" else null
-                    val plot = movieJson.optString("overview", "").ifBlank { null }
-                    val year = movieJson.optString("releaseDate", "").take(4).toIntOrNull()
-                    val score = Score.from10(movieJson.opt("voteAverage").let { v ->
-                        when (v) {
-                            is Number -> v.toDouble()
-                            is String -> v.toDoubleOrNull()
-                            else -> null
-                        }
-                    })
-                    val genresArray = movieJson.optJSONArray("genres")
-                    val tags = if (genresArray != null) {
-                        (0 until genresArray.length()).mapNotNull { i ->
-                            genresArray.optJSONObject(i)?.optString("name", "")?.ifBlank { null }
-                        }
-                    } else emptyList()
-
-                    val movieId = movieJson.optString("id", "")
-                    val movieData = url + (if (movieId.isNotBlank()) "#movieId=$movieId" else "")
-                    val response = newMovieLoadResponse(title, url, TvType.Movie, movieData) {
-                        posterUrl = poster
-                        backgroundPosterUrl = backdrop
-                        this.plot = plot
-                        this.tags = tags
-                        this.year = year
-                        this.score = score
-                        this.duration =
-                            movieJson.optInt("runtime", 0).takeIf { it > 0 }
-                        val actors = siteActors(movieJson)
-                        if (actors.isNotEmpty()) this.actors = actors
-                        siteTrailer(movieJson)?.let {
-                            trailers.add(TrailerData(it, null, false))
-                        }
-                    }
-                    TmdbHelper.enrich(response, isMovie = true)
-                    return response
-                }
-            } catch (_: Exception) {}
+            } catch (e: Exception) {
+                Log.d(TAG, "load movie API failed for $slug: $e")
+            }
         }
 
         // HTML fallback
@@ -739,6 +679,66 @@ class Idlix : MainAPI() {
         return response
     }
 
+    private suspend fun parseSeriesEpisodes(slug: String, seriesJson: JSONObject): List<Episode> {
+        val seasonsArray = seriesJson.optJSONArray("seasons") ?: return emptyList()
+        if (seasonsArray.length() == 0) return emptyList()
+        val defaultSeason = seriesJson.optJSONObject("defaultSeason")
+        val defaultSeasonNum = defaultSeason?.optInt("seasonNumber", 1) ?: 1
+        val episodes = mutableListOf<Episode>()
+
+        for (i in 0 until seasonsArray.length()) {
+            val sObj = seasonsArray.optJSONObject(i) ?: continue
+            val sNum = sObj.optInt("seasonNumber", i + 1)
+            val episodesArray = if (sNum == defaultSeasonNum && defaultSeason != null) {
+                defaultSeason.optJSONArray("episodes")
+            } else {
+                try {
+                    val sResp = app.get(
+                        "$mainUrl/api/series/$slug/season/$sNum",
+                        headers = apiHeaders,
+                        interceptor = cfKiller,
+                        timeout = 25L,
+                    )
+                    if (sResp.code in 200..299) {
+                        val sJson = JSONObject(sResp.text)
+                        sJson.optJSONObject("season")?.optJSONArray("episodes")
+                            ?: sJson.optJSONArray("episodes")
+                    } else {
+                        Log.d(TAG, "season $sNum API answered ${sResp.code} for $slug")
+                        null
+                    }
+                } catch (e: Exception) {
+                    Log.d(TAG, "season $sNum API failed for $slug: $e")
+                    null
+                }
+            } ?: continue
+
+            for (j in 0 until episodesArray.length()) {
+                val ep = episodesArray.optJSONObject(j) ?: continue
+                val epNum = ep.optInt("episodeNumber", 0)
+                if (epNum <= 0) continue
+                val epId = ep.optStringOrNull("id")
+                val epName = ep.optStringOrNull("name")
+                    ?: ep.optStringOrNull("title")
+                    ?: "S${sNum}E$epNum"
+                val still = tmdbImageUrl(ep.optStringOrNull("stillPath"))
+                val epUrl = fixUrl("/series/$slug/season/$sNum/episode/$epNum") +
+                    (if (epId != null) "#episodeId=$epId" else "")
+                episodes.add(newEpisode(epUrl) {
+                    this.name = epName
+                    this.episode = epNum
+                    this.season = sNum
+                    this.posterUrl = still
+                    this.description = ep.optStringOrNull("overview")
+                    this.runTime = ep.optInt("runtime", 0).takeIf { it > 0 }
+                })
+            }
+        }
+        return episodes
+            .distinctBy { it.data }
+            .sortedWith(compareBy({ it.season ?: 0 }, { it.episode ?: 0 }))
+    }
+
     override suspend fun loadLinks(
         data: String,
         isCasting: Boolean,
@@ -747,10 +747,6 @@ class Idlix : MainAPI() {
     ): Boolean {
         ensureMainUrl()
         if (tryLoadFromApi(data, subtitleCallback, callback)) return true
-        if (PlayWindow.canShow()) {
-            PlayWindow.loginOnce("$mainUrl/")
-            if (tryLoadFromApi(data, subtitleCallback, callback)) return true
-        }
         if (tryLoadFromWebView(data, subtitleCallback, callback)) return true
 
         var found = false
@@ -769,7 +765,8 @@ class Idlix : MainAPI() {
         )
 
         val seenUrls = mutableSetOf<String>()
-        suspend fun emitFallback(url: String, qualityLabel: String?) {
+        suspend fun emitFallback(rawUrl: String, qualityLabel: String?) {
+            val url = fixUrl(rawUrl)
             if (!seenUrls.add(url)) return
             val quality = if (qualityLabel != null) {
                 parseQuality(qualityLabel)
@@ -795,6 +792,11 @@ class Idlix : MainAPI() {
                 ) {
                     this.quality = quality
                     this.referer = "$mainUrl/"
+                    this.headers = mapOf(
+                        "Origin" to mainUrl,
+                        "Referer" to "$mainUrl/",
+                        "User-Agent" to USER_AGENT,
+                    )
                 }
             )
             found = true
@@ -807,11 +809,11 @@ class Idlix : MainAPI() {
             // Quality belongs to its own object, not the whole block.
             Regex("""\{[^{}]*"playbackUrl"\s*:\s*"([^"]+)"[^{}]*\}""")
                 .findAll(content).forEach { m ->
-                    val quality = Regex("""quality":"([^"]+)""")
+                    val quality = Regex("""quality"\s*:\s*"([^"]+)""")
                         .find(m.value)?.groupValues?.getOrNull(1)
                     emitFallback(m.groupValues[1], quality)
                 }
-            Regex("""playbackUrl":"([^"]+)""").findAll(content)
+            Regex("""playbackUrl"\s*:\s*"([^"]+)""").findAll(content)
                 .forEach { m -> emitFallback(m.groupValues[1], null) }
         }
 
@@ -820,7 +822,7 @@ class Idlix : MainAPI() {
                 "Stream Idlix tidak tersedia saat ini, coba lagi sebentar lagi"
             )
         }
-        return found
+        return true
     }
 
     /** "Nonton Film X (2024) Subtitle Indonesia | Idlix" -> "X". */
@@ -876,56 +878,46 @@ class Idlix : MainAPI() {
 
         val contentId: String
         try {
+            val refererHeaders = apiHeaders + mapOf("Referer" to "$pageUrl/")
             contentId = when {
                 !directEpId.isNullOrBlank() -> directEpId
                 !directMovieId.isNullOrBlank() -> directMovieId
                 contentType == "movie" -> {
-                    val movieResp = app.get("$mainUrl/api/movies/$slug", headers = apiHeaders + mapOf("Referer" to "$pageUrl/"), interceptor = cfKiller, timeout = 25L)
-                    JSONObject(movieResp.text).optString("id", "")
+                    val movieResp = app.get("$mainUrl/api/movies/$slug", headers = refererHeaders, interceptor = cfKiller, timeout = 25L)
+                    if (movieResp.code !in 200..299) return false
+                    JSONObject(movieResp.text).optStringOrNull("id").orEmpty()
                 }
                 extra.containsKey("season") -> {
                     val sNum = extra["season"] ?: "1"
                     val epNum = extra["episode"]?.toIntOrNull() ?: 1
                     var matchedId = ""
                     try {
-                        val seasonResp = app.get("$mainUrl/api/series/$slug/season/$sNum", headers = apiHeaders + mapOf("Referer" to "$pageUrl/"), interceptor = cfKiller, timeout = 25L)
-                        val seasonJson = JSONObject(seasonResp.text)
-                        val episodes = seasonJson.optJSONObject("season")?.optJSONArray("episodes")
-                            ?: seasonJson.optJSONArray("episodes")
-                        if (episodes != null) {
-                            for (i in 0 until episodes.length()) {
-                                val ep = episodes.optJSONObject(i) ?: continue
-                                if (ep.optInt("episodeNumber", 0) == epNum) {
-                                    matchedId = ep.optString("id", "")
-                                    break
-                                }
-                            }
+                        val seasonResp = app.get("$mainUrl/api/series/$slug/season/$sNum", headers = refererHeaders, interceptor = cfKiller, timeout = 25L)
+                        if (seasonResp.code in 200..299) {
+                            val seasonJson = JSONObject(seasonResp.text)
+                            val episodes = seasonJson.optJSONObject("season")?.optJSONArray("episodes")
+                                ?: seasonJson.optJSONArray("episodes")
+                            matchedId = findEpisodeId(episodes, epNum).orEmpty()
                         }
                     } catch (_: Exception) {}
 
                     if (matchedId.isBlank()) {
                         try {
-                            val seriesResp = app.get("$mainUrl/api/series/$slug", headers = apiHeaders + mapOf("Referer" to "$pageUrl/"), interceptor = cfKiller, timeout = 25L)
-                            val seriesJson = JSONObject(seriesResp.text)
-                            val defEps = seriesJson.optJSONObject("defaultSeason")?.optJSONArray("episodes")
-                            if (defEps != null) {
-                                for (i in 0 until defEps.length()) {
-                                    val ep = defEps.optJSONObject(i) ?: continue
-                                    if (ep.optInt("episodeNumber", 0) == epNum) {
-                                        matchedId = ep.optString("id", "")
-                                        break
-                                    }
-                                }
+                            val seriesResp = app.get("$mainUrl/api/series/$slug", headers = refererHeaders, interceptor = cfKiller, timeout = 25L)
+                            if (seriesResp.code in 200..299) {
+                                val defEps = JSONObject(seriesResp.text).optJSONObject("defaultSeason")?.optJSONArray("episodes")
+                                matchedId = findEpisodeId(defEps, epNum).orEmpty()
                             }
                         } catch (_: Exception) {}
                     }
                     matchedId
                 }
                 else -> {
-                    val seriesResp = app.get("$mainUrl/api/series/$slug", headers = apiHeaders + mapOf("Referer" to "$pageUrl/"), interceptor = cfKiller, timeout = 25L)
+                    val seriesResp = app.get("$mainUrl/api/series/$slug", headers = refererHeaders, interceptor = cfKiller, timeout = 25L)
+                    if (seriesResp.code !in 200..299) return false
                     val seriesJson = JSONObject(seriesResp.text)
-                    seriesJson.optJSONObject("defaultSeason")?.optJSONArray("episodes")?.optJSONObject(0)?.optString("id", "")
-                        ?: seriesJson.optString("id", "")
+                    seriesJson.optJSONObject("defaultSeason")?.optJSONArray("episodes")?.optJSONObject(0)?.optStringOrNull("id")
+                        ?: seriesJson.optStringOrNull("id").orEmpty()
                 }
             }
             if (contentId.isBlank()) return false
@@ -938,15 +930,16 @@ class Idlix : MainAPI() {
             val playInfoResp = app.get(
                 "$mainUrl/api/watch/play-info/$playInfoType/$contentId",
                 headers = apiHeaders + mapOf("Referer" to "$pageUrl/"),
-                interceptor = cfKiller
+                interceptor = cfKiller,
+                timeout = 25L,
             )
+            if (playInfoResp.code !in 200..299) return false
             val playInfo = JSONObject(playInfoResp.text)
-            val gateToken = playInfo.optString("gateToken", "")
-            if (gateToken.isBlank()) return false
+            val gateToken = playInfo.optStringOrNull("gateToken") ?: return false
             // A Turnstile-gated claim always fails here; let the WebView path handle it right away.
-            if (playInfo.has("verification")) return false
+            if (!playInfo.isNull("verification")) return false
 
-            val kind = playInfo.optString("kind", "")
+            val kind = playInfo.optStringOrNull("kind").orEmpty()
             if (kind == "gate") {
                 val unlockAt = playInfo.optLong("unlockAt", 0L)
                 val serverNow = playInfo.optLong("serverNow", 0L)
@@ -959,93 +952,75 @@ class Idlix : MainAPI() {
             var claimJson = postClaim(gateToken, pageUrl)
 
             var retries = 0
-            while (claimJson.optString("kind") == "pending" && retries < 3) {
+            while (claimJson.optStringOrNull("kind") == "pending" && retries < 3) {
                 val remainingMs = claimJson.optLong("remainingMs", 1000L)
                 delay(minOf(maxOf(500L, remainingMs + 200L), 3000L))
                 claimJson = postClaim(gateToken, pageUrl)
                 retries++
             }
 
-            val rawRedeemUrl = claimJson.optString("redeemUrl", "")
-            val claim = claimJson.optString("claim", "")
-            val initialMaster = claimJson.optString("initialMasterUrl", "")
+            val rawRedeemUrl = claimJson.optStringOrNull("redeemUrl").orEmpty()
+            val claim = claimJson.optStringOrNull("claim")
+            val initialMaster = claimJson.optStringOrNull("initialMasterUrl")
 
             var streamUrl: String? = null
             var subtitles: List<Pair<String, String>> = emptyList()
 
-            if (claim.isNotBlank()) {
-                val fullRedeemUrl = when {
-                    rawRedeemUrl.startsWith("http") -> rawRedeemUrl
-                    rawRedeemUrl.isNotBlank() -> "$mainUrl" + (if (rawRedeemUrl.startsWith("/api")) "" else "/api") + rawRedeemUrl
-                    else -> "$mainUrl/api/watch/session/redeem"
-                }
-
+            if (claim != null) {
+                val fullRedeemUrl = resolveRedeemUrl(rawRedeemUrl)
                 val redeemPayload = JSONObject().put("claim", claim).put("mode", "browser").toString()
+                val redeemHeaders = jsonHeaders()
 
                 try {
                     val redeemResp = app.post(
                         fullRedeemUrl,
-                        headers = mapOf(
-                            "User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36",
-                            "Origin" to mainUrl,
-                            "Referer" to "$mainUrl/",
-                            "Content-Type" to "application/json"
-                        ),
+                        headers = redeemHeaders,
                         json = JsonAsString(redeemPayload),
-                        interceptor = cfKiller
+                        interceptor = cfKiller,
+                        timeout = 25L,
                     )
-                    val redeemJson = JSONObject(redeemResp.text)
-                    streamUrl = redeemJson.optString("url", "").ifBlank { null }
-                    subtitles = parseSubtitles(redeemJson.optJSONArray("subtitles"))
+                    if (redeemResp.code in 200..299) {
+                        val redeemJson = JSONObject(redeemResp.text)
+                        streamUrl = redeemJson.optStringOrNull("url")
+                        subtitles = parseSubtitles(redeemJson.optJSONArray("subtitles"))
+                    }
                 } catch (_: Exception) {}
 
                 if (streamUrl == null && !fullRedeemUrl.contains("majorplay.net")) {
                     try {
                         val pentosResp = app.post(
                             "https://e2e.majorplay.net/api/play",
-                            headers = mapOf(
-                                "User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36",
-                                "Origin" to mainUrl,
-                                "Referer" to "$mainUrl/",
-                                "Content-Type" to "application/json"
-                            ),
-                            json = JsonAsString(redeemPayload)
+                            headers = redeemHeaders,
+                            json = JsonAsString(redeemPayload),
+                            timeout = 25L,
                         )
-                        val pentosJson = JSONObject(pentosResp.text)
-                        streamUrl = pentosJson.optString("url", "").ifBlank { null }
-                        if (subtitles.isEmpty()) {
-                            subtitles = parseSubtitles(pentosJson.optJSONArray("subtitles"))
+                        if (pentosResp.code in 200..299) {
+                            val pentosJson = JSONObject(pentosResp.text)
+                            streamUrl = pentosJson.optStringOrNull("url")
+                            if (subtitles.isEmpty()) {
+                                subtitles = parseSubtitles(pentosJson.optJSONArray("subtitles"))
+                            }
                         }
                     } catch (_: Exception) {}
                 }
 
-                if (streamUrl == null && initialMaster.isNotBlank()) {
+                if (streamUrl == null && initialMaster != null) {
                     streamUrl = initialMaster
                 }
 
                 if (streamUrl != null) {
-                    subtitles.forEach { (lang, path) ->
-                        val subUrl = if (path.startsWith("http")) path else fixUrl(path)
-                        // Header sama seperti jalur WebView (emitSubtitles).
-                        subtitleCallback(newSubtitleFile(lang, subUrl) {
-                            this.headers = mapOf(
-                                "Origin" to mainUrl,
-                                "Referer" to "$mainUrl/",
-                                "User-Agent" to (apiHeaders["User-Agent"] ?: "")
-                            )
-                        })
-                    }
+                    emitSubtitles(subtitles, USER_AGENT, subtitleCallback)
                     val maxHeight = claimJson.optInt("maxHeight", 0)
-                    registerSession(streamUrl, claimJson, apiHeaders["User-Agent"], null)
-                    emitStream(streamUrl, maxHeight, apiHeaders["User-Agent"], callback)
+                    registerSession(streamUrl, claimJson, USER_AGENT, null)
+                    emitStream(streamUrl, maxHeight, USER_AGENT, callback)
                     return true
                 }
             }
 
-            if (initialMaster.isNotBlank()) {
+            if (initialMaster != null) {
                 val maxHeight = claimJson.optInt("maxHeight", 0)
-                registerSession(initialMaster, claimJson, apiHeaders["User-Agent"], null)
-                emitStream(initialMaster, maxHeight, apiHeaders["User-Agent"], callback)
+                registerSession(initialMaster, claimJson, USER_AGENT, null)
+                emitStream(initialMaster, maxHeight, USER_AGENT, callback)
                 return true
             }
         } catch (_: Exception) {
@@ -1053,6 +1028,25 @@ class Idlix : MainAPI() {
         }
 
         return false
+    }
+
+    private fun findEpisodeId(episodes: JSONArray?, epNum: Int): String? {
+        if (episodes == null) return null
+        for (i in 0 until episodes.length()) {
+            val ep = episodes.optJSONObject(i) ?: continue
+            if (ep.optInt("episodeNumber", 0) == epNum) {
+                return ep.optStringOrNull("id")
+            }
+        }
+        return null
+    }
+
+    private fun resolveRedeemUrl(raw: String): String = when {
+        raw.startsWith("http") -> raw
+        raw.startsWith("/api") -> "$mainUrl$raw"
+        raw.startsWith("/") -> "$mainUrl/api$raw"
+        raw.isNotBlank() -> "$mainUrl/api/$raw"
+        else -> "$mainUrl/api/watch/session/redeem"
     }
 
     private suspend fun tryLoadFromWebView(
@@ -1089,14 +1083,14 @@ class Idlix : MainAPI() {
                     val json = req.url.queryParameter("d")?.let { runCatching { JSONObject(it) }.getOrNull() }
                     Log.d(TAG, "webview session: ${json?.keys()?.asSequence()?.toList()}")
                     if (json != null) sessionData.set(json)
-                    json?.optString("url").isNullOrBlank().not()
+                    json?.optStringOrNull("url") != null
                 } else {
                     Log.d(TAG, "webview request: ${req.method} ${req.url.host}${req.url.encodedPath}")
                     false
                 }
             }
             val session = sessionData.get()
-            val streamUrl = session?.optString("url")?.ifBlank { null } ?: request?.url?.toString()
+            val streamUrl = session?.optStringOrNull("url") ?: request?.url?.toString()
             if (streamUrl == null) {
                 Log.d(TAG, "webview gave no stream, last player state: $lastStatus")
                 return false
@@ -1104,7 +1098,7 @@ class Idlix : MainAPI() {
             val userAgent = request?.header("User-Agent") ?: WebViewResolver.webViewUserAgent
             val cookie = runCatching { CookieManager.getInstance().getCookie(mainUrl) }.getOrNull()
             registerSession(streamUrl, session, userAgent, cookie)
-            session?.optJSONArray("subtitles")?.let { emitSubtitles(it, userAgent, subtitleCallback) }
+            session?.optJSONArray("subtitles")?.let { emitSubtitles(parseSubtitles(it), userAgent, subtitleCallback) }
             emitStream(streamUrl, session?.optInt("maxHeight", 0) ?: 0, userAgent, callback)
             true
         } catch (e: Exception) {
@@ -1117,21 +1111,25 @@ class Idlix : MainAPI() {
         if (subs == null) return emptyList()
         return (0 until subs.length()).mapNotNull { i ->
             val sub = subs.optJSONObject(i) ?: return@mapNotNull null
-            val label = sub.optString("label").ifBlank { sub.optString("lang", "") }
-            val path = sub.optString("path", "")
-            if (label.isNotBlank() && path.isNotBlank()) label to path else null
+            val label = sub.optStringOrNull("label") ?: sub.optStringOrNull("lang") ?: return@mapNotNull null
+            val path = sub.optStringOrNull("path") ?: return@mapNotNull null
+            label to path
         }
     }
 
     private suspend fun emitSubtitles(
-        subs: JSONArray,
+        subtitles: List<Pair<String, String>>,
         userAgent: String?,
         subtitleCallback: (SubtitleFile) -> Unit
     ) {
-        val subHeaders = mutableMapOf("Origin" to mainUrl, "Referer" to "$mainUrl/")
-        if (!userAgent.isNullOrBlank()) subHeaders["User-Agent"] = userAgent
-        parseSubtitles(subs).forEach { (label, path) ->
-            subtitleCallback(newSubtitleFile(label, if (path.startsWith("http")) path else fixUrl(path)) {
+        if (subtitles.isEmpty()) return
+        val subHeaders = buildMap {
+            put("Origin", mainUrl)
+            put("Referer", "$mainUrl/")
+            if (!userAgent.isNullOrBlank()) put("User-Agent", userAgent)
+        }
+        subtitles.forEach { (label, path) ->
+            subtitleCallback(newSubtitleFile(label, fixUrl(path)) {
                 this.headers = subHeaders
             })
         }
@@ -1140,13 +1138,10 @@ class Idlix : MainAPI() {
     private suspend fun postClaim(gateToken: String, pageUrl: String): JSONObject {
         val claimResp = app.post(
             "$mainUrl/api/watch/session/claim",
-            headers = apiHeaders + mapOf(
-                "Origin" to mainUrl,
-                "Referer" to "$pageUrl/",
-                "Content-Type" to "application/json"
-            ),
-            json = JsonAsString("""{"gateToken":"$gateToken"}"""),
-            interceptor = cfKiller
+            headers = jsonHeaders(referer = "$pageUrl/"),
+            json = JsonAsString(JSONObject().put("gateToken", gateToken).toString()),
+            interceptor = cfKiller,
+            timeout = 25L,
         )
         return JSONObject(claimResp.text)
     }
@@ -1215,12 +1210,13 @@ class Idlix : MainAPI() {
 
     private fun registerSession(streamUrl: String, data: JSONObject?, userAgent: String?, cookie: String?) {
         val master = streamUrl.toHttpUrlOrNull() ?: return
+        if (sessions.size >= MAX_SESSIONS) sessions.clear()
         sessions[streamUrl] = StreamSession(
             masterUrl = master,
-            claim = data?.optString("claim")?.ifBlank { null },
-            redeemUrl = data?.optString("redeemUrl")?.ifBlank { null },
-            renewalToken = data?.optString("renewalToken")?.ifBlank { null },
-            progressToken = data?.optString("progressToken")?.ifBlank { null },
+            claim = data?.optStringOrNull("claim"),
+            redeemUrl = data?.optStringOrNull("redeemUrl"),
+            renewalToken = data?.optStringOrNull("renewalToken"),
+            progressToken = data?.optStringOrNull("progressToken"),
             userAgent = userAgent,
             cookie = cookie
         )
@@ -1277,53 +1273,49 @@ class Idlix : MainAPI() {
         session.progressToken?.let { payload.put("progressToken", it) }
         val resp = app.post(
             "$mainUrl/api/watch/session/refresh-claim",
-            headers = sessionHeaders(session, withCookie = true),
+            headers = jsonHeaders(userAgent = session.userAgent, cookie = session.cookie),
             json = JsonAsString(payload.toString())
         )
         val json = runCatching { JSONObject(resp.text) }.getOrNull()
-            ?.takeIf { it.optString("kind") == "pentos" && it.optString("claim").isNotBlank() }
+            ?.takeIf { it.optStringOrNull("kind") == "pentos" && it.optStringOrNull("claim") != null }
         if (json == null) {
             Log.d(TAG, "claim renewal refused (${resp.code})")
             return null
         }
-        val claim = json.optString("claim")
+        val claim = json.optStringOrNull("claim") ?: return null
         session.claim = claim
-        json.optString("renewalToken").ifBlank { null }?.let { session.renewalToken = it }
-        json.optString("progressToken").ifBlank { null }?.let { session.progressToken = it }
-        json.optString("redeemUrl").ifBlank { null }?.let { session.redeemUrl = it }
+        json.optStringOrNull("renewalToken")?.let { session.renewalToken = it }
+        json.optStringOrNull("progressToken")?.let { session.progressToken = it }
+        json.optStringOrNull("redeemUrl")?.let { session.redeemUrl = it }
         return postRedeem(session, claim)
     }
 
     private suspend fun postRedeem(session: StreamSession, claim: String): String? {
         val raw = session.redeemUrl.orEmpty()
         val external = raw.startsWith("http")
-        val url = when {
-            external -> raw
-            raw.isNotBlank() -> mainUrl + (if (raw.startsWith("/api")) "" else "/api") + raw
-            else -> "$mainUrl/api/watch/session/redeem"
-        }
+        val url = resolveRedeemUrl(raw)
         val resp = app.post(
             url,
-            headers = sessionHeaders(session, withCookie = !external),
+            headers = jsonHeaders(
+                userAgent = session.userAgent,
+                cookie = if (external) null else session.cookie,
+            ),
             json = JsonAsString(JSONObject().put("claim", claim).put("mode", "browser").toString())
         )
         if (!resp.isSuccessful) {
             Log.d(TAG, "redeem refused (${resp.code})")
             return null
         }
-        return runCatching { JSONObject(resp.text).optString("url") }.getOrNull()?.ifBlank { null }
+        return runCatching { JSONObject(resp.text).optStringOrNull("url") }.getOrNull()
     }
 
-    private fun sessionHeaders(session: StreamSession, withCookie: Boolean): Map<String, String> {
-        val headers = mutableMapOf(
-            "Accept" to "application/json",
-            "Content-Type" to "application/json",
-            "Origin" to mainUrl,
-            "Referer" to "$mainUrl/"
-        )
-        session.userAgent?.let { headers["User-Agent"] = it }
-        if (withCookie) session.cookie?.let { headers["Cookie"] = it }
-        return headers
+    private fun JSONObject.optStringOrNull(key: String): String? =
+        if (isNull(key)) null else optString(key).trim().takeIf { it.isNotEmpty() && !it.equals("null", true) }
+
+    private fun JSONObject.optDoubleOrNull(key: String): Double? = when (val v = opt(key)) {
+        is Number -> v.toDouble().takeIf { it.isFinite() }
+        is String -> v.toDoubleOrNull()?.takeIf { it.isFinite() }
+        else -> null
     }
 
     private fun nowSec() = System.currentTimeMillis() / 1000
@@ -1350,6 +1342,9 @@ class Idlix : MainAPI() {
 
     companion object {
         private const val TAG = "Idlix"
+        private const val USER_AGENT =
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36"
+        private const val MAX_SESSIONS = 50
 
         // Stable addresses that redirect (301) to the current mirror domain, tried in this order.
         private val BACKUP_HOSTS = listOf("idlixian.com", "idlix.com")
@@ -1429,7 +1424,6 @@ class Idlix : MainAPI() {
                 }
                 if (!window.__csIdlixAuto) {
                     window.__csIdlixAuto = true;
-                    var last = '';
                     setInterval(function () {
                         var play = document.querySelector('button.group.cursor-pointer.z-10');
                         if (play) play.click();
@@ -1437,11 +1431,6 @@ class Idlix : MainAPI() {
                             var t = (b.innerText || '').trim();
                             if (!b.disabled && /^(skip ad|lewati iklan)/i.test(t)) b.click();
                         });
-                        var now = state();
-                        if (now !== last) {
-                            last = now;
-                            new Image().src = location.origin + '/__cs_state.png?' + Date.now();
-                        }
                     }, 1000);
                 }
                 return state();
