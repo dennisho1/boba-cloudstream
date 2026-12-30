@@ -9,7 +9,7 @@ import com.lagradost.cloudstream3.utils.Qualities
 import com.lagradost.cloudstream3.utils.newExtractorLink
 import com.lagradost.nicehttp.JsonAsString
 import org.json.JSONObject
-import java.security.MessageDigest
+import java.util.Calendar
 import java.util.Locale
 
 class MovieBox : MainAPI() {
@@ -38,10 +38,28 @@ class MovieBox : MainAPI() {
 
     private var bearerToken: String? = null
 
+    // "rank:<id>" = a curated ranking list from the site's home page.
+    // "filter:<tabId>|<country>|<genre>|<sort>|<year>|<subjectTypes>" = the site's category filter
+    // (tabId 2 = movies, 5 = series). "Latest" sorts by release date; "Drama"/"Anime" genres keep
+    // out the short clips that otherwise flood the newest items. Year "now" = the current year.
     override val mainPage = mainPageOf(
-        "872031290915189720" to "Trending",
-        "4380734070238626200" to "K-Drama: New Release",
-        "6528093688173053896" to "Trending Indonesia"
+        "rank:872031290915189720" to "Trending",
+        "rank:4019055174353407000" to "Baru Ditambahkan",
+        "filter:5|Korea|Drama|Latest|All|2" to "Drakor Terbaru",
+        "filter:5|China|Drama|Latest|All|2" to "Drachin Terbaru",
+        "filter:5|Indonesia|Drama|Latest|All|2" to "Series Indonesia Terbaru",
+        "filter:5|United States|Drama|Latest|All|1,2" to "Western Terbaru",
+        "filter:5|All|Anime|Latest|All|1,2" to "Anime Terbaru",
+        "filter:2|All|All|Hottest|now|1" to "Film Populer Tahun Ini",
+        "filter:2|Indonesia|All|Hottest|All|1" to "Film Indonesia",
+        "rank:4380734070238626200" to "K-Drama: New Release",
+        "rank:5283462032510044280" to "Trending Drama Indonesia",
+        "rank:6528093688173053896" to "Trending Film Indonesia",
+        "rank:1164329479448281992" to "Thai Drama",
+        "rank:4133256925603588432" to "Japanese Drama",
+        "rank:8617025562613270856" to "Animeverse",
+        "rank:5549742004948601072" to "Dubbing Indonesia",
+        "rank:5848753831881965888" to "Horor Indonesia",
     )
 
     private val baseHeaders = mapOf(
@@ -49,14 +67,6 @@ class MovieBox : MainAPI() {
         "User-Agent" to USER_AGENT,
         "X-Client-Info" to "{\"timezone\":\"Asia/Jakarta\"}"
     )
-
-    private fun clientTimeToken(): String {
-        val ts = (System.currentTimeMillis() / 1000).toInt()
-        val rev = ts.toString().reversed()
-        val md5 = MessageDigest.getInstance("MD5").digest(rev.toByteArray())
-            .joinToString("") { "%02x".format(it) }
-        return "$ts,$md5"
-    }
 
     private suspend fun fetchWithFallback(
         path: String,
@@ -84,10 +94,6 @@ class MovieBox : MainAPI() {
         }
         if (lastBody.isNotBlank()) return lastBody
         throw lastError ?: IllegalStateException("Semua mirror MovieBox gagal diakses")
-    }
-
-    private suspend fun apiGet(path: String): String {
-        return fetchWithFallback(path, headers = baseHeaders, timeout = 20L)
     }
 
     private suspend fun apiPost(path: String, data: String): String {
@@ -131,10 +137,6 @@ class MovieBox : MainAPI() {
             "X-Request-Lang" to "en"
         )
         return fetchWithFallback(path, headers = headers, referer = "$mainUrl/", timeout = 20L)
-    }
-
-    private suspend fun tokenGet(path: String): String {
-        return app.get("$mainUrl$path", headers = baseHeaders).text
     }
 
     private fun detailPathFromUrl(url: String): String {
@@ -216,9 +218,35 @@ class MovieBox : MainAPI() {
     }
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
-        val rankingId = request.data
-        val raw = apiGetWithToken("/wefeed-h5api-bff/ranking-list/content?id=$rankingId&page=$page&perPage=12")
-        val items = toSubjectList(raw)
+        val raw: String
+        val subjects = if (request.data.startsWith("filter:")) {
+            val f = request.data.removePrefix("filter:").split("|")
+            val tabId = f.getOrElse(0) { "2" }.toIntOrNull() ?: 2
+            val country = f.getOrElse(1) { "All" }
+            val genre = f.getOrElse(2) { "All" }
+            val sort = f.getOrElse(3) { "Latest" }
+            val yearRaw = f.getOrElse(4) { "All" }
+            val types = f.getOrElse(5) { "1,2" }
+            val year = if (yearRaw == "now") Calendar.getInstance().get(Calendar.YEAR).toString() else yearRaw
+            val allowed = types.split(",").mapNotNull { it.trim().toIntOrNull() }.toSet()
+            val body = JSONObject()
+                .put("tabId", tabId)
+                .put("classify", "All")
+                .put("country", country)
+                .put("genre", genre)
+                .put("sort", sort)
+                .put("year", year)
+                .put("page", page)
+                .put("perPage", 24)
+                .toString()
+            raw = apiPost("/wefeed-h5api-bff/subject/filter", body)
+            toSubjectList(raw).filter { toInt(it["subjectType"]) in allowed }
+        } else {
+            val rankingId = request.data.removePrefix("rank:")
+            raw = apiGetWithToken("/wefeed-h5api-bff/ranking-list/content?id=$rankingId&page=$page&perPage=12")
+            toSubjectList(raw)
+        }
+        val items = subjects
             .filter { isSafeSubject(it) }
             .mapNotNull { toSearchResponseFromSubject(it) }
             .distinctBy { it.url }
@@ -298,8 +326,9 @@ class MovieBox : MainAPI() {
             }
         }
 
-        // mainPage: pasangan (id ranking, nama seksi).
-        val pools = mainPage.flatMap { (id, _) ->
+        // mainPage: hanya seksi "rank:" yang dipakai sebagai pool cadangan.
+        val pools = mainPage.filter { it.data.startsWith("rank:") }.flatMap { (data, _) ->
+            val id = data.removePrefix("rank:")
             val r = apiGetWithToken("/wefeed-h5api-bff/ranking-list/content?id=$id&page=1&perPage=20")
             toSubjectList(r)
         }
@@ -348,7 +377,6 @@ class MovieBox : MainAPI() {
         val tvType = toTvType(subjectType, subject["genre"]?.toString())
         // Field API terbukti ada: duration (detik), stills.url (backdrop),
         // trailer.videoAddress.url, dan data.stars (nama/karakter/avatar).
-        // Yang kosong tetap diisi TmdbHelper.enrich (pencocokan ketat).
         val durationSec = toInt(subject["duration"]) ?: 0
         val durationMin = if (durationSec > 0) (durationSec / 60).takeIf { it > 0 } else null
         val backdrop = (subject["stills"] as? Map<*, *>)?.get("url")?.toString()
@@ -369,8 +397,6 @@ class MovieBox : MainAPI() {
             }
             .orEmpty()
         val year = subject["releaseDate"]?.toString()?.take(4)?.toIntOrNull()
-        val countryName = subject["countryName"]?.toString()?.ifBlank { null }
-        val tmdbHints = listOfNotNull(countryName) + tags
         val dubs = (subject["dubs"] as? List<*>)?.mapNotNull { it as? Map<*, *> }.orEmpty()
 
         val recommendations = if (subjectId.isNotBlank()) {
@@ -428,7 +454,7 @@ class MovieBox : MainAPI() {
                 }
             }
 
-            val response = newTvSeriesLoadResponse(title, url, tvType, episodes) {
+            return newTvSeriesLoadResponse(title, url, tvType, episodes) {
                 this.posterUrl = poster
                 this.backgroundPosterUrl = backdrop
                 this.plot = plot
@@ -440,15 +466,13 @@ class MovieBox : MainAPI() {
                 addTrailer(trailerUrl)
                 this.score = Score.from10(imdbRating)
             }
-            if (subjectType != 6) TmdbHelper.enrich(response, isMovie = false, hints = tmdbHints)
-            return response
         }
 
         val firstSeason = seasons.firstOrNull()
         val defaultSe = toInt(firstSeason?.get("se")) ?: 0
         val defaultEp = if ((toInt(firstSeason?.get("maxEp")) ?: 0) >= 1) 1 else 0
 
-        val response = newMovieLoadResponse(title, url, tvType, "$mainUrl/movies/$detailPath?id=$subjectId&type=/movie/detail&detailSe=$defaultSe&detailEp=$defaultEp&lang=en") {
+        return newMovieLoadResponse(title, url, tvType, "$mainUrl/movies/$detailPath?id=$subjectId&type=/movie/detail&detailSe=$defaultSe&detailEp=$defaultEp&lang=en") {
             this.posterUrl = poster
             this.backgroundPosterUrl = backdrop
             this.plot = plot
@@ -460,8 +484,6 @@ class MovieBox : MainAPI() {
             addTrailer(trailerUrl)
             this.score = Score.from10(imdbRating)
         }
-        if (subjectType != 6) TmdbHelper.enrich(response, isMovie = true, hints = tmdbHints)
-        return response
     }
 
     override suspend fun loadLinks(
