@@ -1,4 +1,4 @@
-package com.indo
+package com.idlix
 
 import com.fasterxml.jackson.databind.JsonNode
 import com.fasterxml.jackson.databind.ObjectMapper

@@ -1,4 +1,4 @@
-package com.indo
+package com.idlix
 
 import android.annotation.SuppressLint
 import android.app.Dialog
